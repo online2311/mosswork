@@ -6,6 +6,7 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from octop.infra.credits.billing import assert_credit_precheck
 from octop.infra.errors import ErrorCode, MossworkError
 from octop.infra.utils.host_dirs import (
     assert_backend_root_dirs_allowed,
@@ -177,6 +178,14 @@ def raise_if_backend_outside_user_root(policy_repo: Any, user_id: int, backend: 
             ErrorCode.WORKSPACE_ROOT_RESTRICTED if allowed else ErrorCode.WORKSPACE_OP_UNSUPPORTED
         )
         raise MossworkError(code, str(exc)) from exc
+
+
+def assert_credit_precheck_available(policy_repo: Any, user_id: int, model_ref: str | None = None) -> None:
+    """Balance floor for credit-billed accounts. No-op when billing is off."""
+    db = getattr(policy_repo, "_db", None)
+    if db is None:
+        return
+    assert_credit_precheck(db, user_id, model_ref=model_ref)
 
 
 def assert_token_quota_available(policy_repo: Any, usage_repo: Any, user_id: int) -> None:

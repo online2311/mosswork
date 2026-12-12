@@ -55,3 +55,11 @@ def assert_user_deletable(conn: Any, user_id: int) -> None:
         "SELECT thread_id FROM threads WHERE user_id = ?", (user_id,)
     ).fetchall():
         assert_thread_deletable(conn, str(row["thread_id"]))
+    # Wallet and ledger rows use ON DELETE RESTRICT. Refuse the delete first so
+    # operators disable the account instead of breaking the conservation identity.
+    for table in ("credit_grants", "credit_ledger"):
+        held = conn.execute(
+            f"SELECT 1 FROM {table} WHERE user_id = ? LIMIT 1", (user_id,)
+        ).fetchone()
+        if held is not None:
+            raise RetainedResourceError("Credit balances and ledger history must be retained")

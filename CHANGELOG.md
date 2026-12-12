@@ -8,6 +8,7 @@
 
 ### Added
 
+- External event gift cards can be claimed on `/e/:qrToken`, redeemed into a RMB micro-CNY wallet, and billed with FEFO grants. Phone login uses Cloudflare Turnstile, with a mock switch for local tests. Production Compose runs PostgreSQL plus optional Nginx and cloudflared.
 - Let administrators inspect local server and browser error stacks from Advanced Settings without configuring telemetry.
 - Open a separate desktop error-log window from About mosswork, with shortcuts to native, per-account runtime and local server log folders.
 - Offer 12 bundled skills in the resource market for users to install in their chosen skill package.

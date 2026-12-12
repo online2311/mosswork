@@ -66,6 +66,7 @@ class UserRow:
     permissions: builtins.list[str] = field(default_factory=list)
     role_name: str | None = None
     avatar_icon: str | None = None
+    phone: str | None = None
 
     @classmethod
     def from_row(cls, r: DbRow) -> UserRow:
@@ -92,6 +93,7 @@ class UserRow:
             permissions=_parse_permissions(r["permissions"] if "permissions" in keys else None),
             role_name=role_name or None,
             avatar_icon=avatar_icon or None,
+            phone=str(r["phone"]) if "phone" in keys and r["phone"] else None,
         )
 
 
@@ -112,6 +114,7 @@ class UserRepo:
         sso_subject: str | None = None,
         permissions: builtins.list[str] | None = None,
         role_name: str | None = None,
+        phone: str | None = None,
     ) -> int:
         with self._db.transaction() as conn:
             return self.create_in_transaction(
@@ -126,6 +129,7 @@ class UserRepo:
                 sso_subject=sso_subject,
                 permissions=permissions,
                 role_name=role_name,
+                phone=phone,
             )
 
     def create_in_transaction(
@@ -142,6 +146,7 @@ class UserRepo:
         sso_subject: str | None = None,
         permissions: builtins.list[str] | None = None,
         role_name: str | None = None,
+        phone: str | None = None,
     ) -> int:
         """Use the product allocator inside an already owned transaction."""
         perms_json = json.dumps(permissions or [], ensure_ascii=False)
@@ -149,8 +154,8 @@ class UserRepo:
             conn,
             "INSERT INTO users(username, password_hash, role, display_name, locale, "
             "email, sso_provider_id, sso_subject, disabled, created_at, permissions, "
-            "role_name) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+            "role_name, phone) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
             (
                 username,
                 password_hash,
@@ -163,6 +168,7 @@ class UserRepo:
                 now_ts(),
                 perms_json,
                 role_name,
+                phone,
             ),
         )
         # Once a source is explicitly configured, new employees wait for assignments.
@@ -178,6 +184,11 @@ class UserRepo:
     def get(self, user_id: int) -> UserRow | None:
         with self._db.connect() as conn:
             r = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return UserRow.from_row(r) if r else None
+
+    def get_by_phone(self, phone: str) -> UserRow | None:
+        with self._db.connect() as conn:
+            r = conn.execute("SELECT * FROM users WHERE phone = ?", (phone,)).fetchone()
         return UserRow.from_row(r) if r else None
 
     def get_by_username(self, username: str) -> UserRow | None:

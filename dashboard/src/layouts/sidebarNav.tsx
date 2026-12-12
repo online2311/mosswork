@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Ticket } from "lucide-react";
 import {
   Monitor,
   Bot,
@@ -343,6 +344,14 @@ export function buildNavSections(
       path: "/admin/plugins",
       icon: <Puzzle size={iconSize} strokeWidth={iconStroke} />,
       labelKey: "nav.adminPlugins",
+    });
+  }
+  if (user?.role === "admin") {
+    adminItems.push({
+      key: "admin-promos",
+      path: "/admin/promos",
+      icon: <Ticket size={iconSize} strokeWidth={iconStroke} />,
+      labelKey: "nav.adminPromos",
     });
   }
   if (navAllowed(user, "admin-security")) {

@@ -6,4 +6,6 @@
 
 `Dockerfile` 构建基础应用镜像，`enterprise/compose.yml` 组合企业服务。其他 Compose 文件适用于基础模式和开发环境。
 
+外部活动礼卡与人民币额度的生产组合是 [`docker-compose.event.yml`](docker-compose.event.yml)：应用服务、PostgreSQL、可选 Nginx 反代（profile `edge`）和可选 `cloudflared`（profile `tunnel`）。变量说明见仓库根目录 `.env.example` 与 `docs/event-token-deploy.md`。
+
 [English](README.md)

@@ -25,11 +25,16 @@ from octop.infra.agents.settings.runtime_limits import agent_model_settings, age
 from octop.infra.company_runtime import CHECKPOINT_FORMAT, PROTOCOL_VERSION
 from octop.infra.company_runtime.compatibility import validated_snapshot
 from octop.infra.company_runtime.model_context import model_token_limits
+from octop.infra.credits.billing import settle_usage
+from octop.infra.credits.guards import begin_billed_stream, release_stream
 from octop.infra.db.repos.company_runtime import CompanyRuntimeRepo, RuntimeConflict, encode
 from octop.infra.db.repos.execution import ExecutionConflict
 from octop.infra.db.repos.thread_messages import ThreadMessageInput
 from octop.infra.errors import ErrorCode, MossworkError
-from octop.infra.users.resource_policy import assert_token_quota_available
+from octop.infra.users.resource_policy import (
+    assert_credit_precheck_available,
+    assert_token_quota_available,
+)
 from octop.infra.utils.asyncio import offload
 from octop.infra.utils.stream_timeout import bounded_stream
 
@@ -395,6 +400,12 @@ class CompanyRuntimeService:
             self.services.usage_repo,
             self.owner,
         )
+        await offload(
+            assert_credit_precheck_available,
+            self.services.user_policy_repo,
+            self.owner,
+            body.get("model"),
+        )
         request = {
             k: v for k, v in body.items() if k not in {"recovery_token", "installation_token"}
         }
@@ -646,6 +657,7 @@ class CompanyRuntimeService:
                     else "max_tokens": output
                 }
             )
+        held_stream = await offload(begin_billed_stream, self.services.db, self.owner, ref)
         try:
             next_check = 0.0
             async for chunk in bounded_stream(
@@ -667,6 +679,9 @@ class CompanyRuntimeService:
             # StreamingResponse cancels this scope again while the client is
             # disconnecting. Finish both writes before acknowledging teardown.
             with CancelScope(shield=True):
+                if held_stream:
+                    release_stream(self.owner)
+                    held_stream = False
                 if shared is not None:
                     assert execution is not None
                     with suppress(Exception):
@@ -683,17 +698,38 @@ class CompanyRuntimeService:
                             *fence,
                             "completed" if succeeded else "unknown",
                         )
-                await offload(
+                details = usage.get("input_token_details") or {}
+                input_tokens = int(usage.get("input_tokens", 0))
+                output_tokens = int(usage.get("output_tokens", 0))
+                cache_read_tokens = int(details.get("cache_read") or 0)
+                cache_write_tokens = int(details.get("cache_creation") or 0)
+                uncached_input_tokens = max(0, input_tokens - cache_read_tokens - cache_write_tokens)
+                usage_id = await offload(
                     self.services.usage_repo.record,
                     agent_id=task["agent_id"],
                     user_id=self.owner,
                     thread_id=task["thread_id"],
                     model=ref,
                     source="company_runtime",
-                    input_tokens=int(usage.get("input_tokens", 0)),
-                    output_tokens=int(usage.get("output_tokens", 0)),
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    uncached_input_tokens=uncached_input_tokens,
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
                     **({"execution_id": shared["run_id"]} if shared is not None else {}),
                 )
+                with suppress(Exception):
+                    await offload(
+                        settle_usage,
+                        self.services.db,
+                        usage_log_id=int(usage_id),
+                        user_id=self.owner,
+                        model_ref=ref,
+                        uncached_input_tokens=uncached_input_tokens,
+                        cache_read_tokens=cache_read_tokens,
+                        cache_write_tokens=cache_write_tokens,
+                        output_tokens=output_tokens,
+                    )
 
     async def checkpoints(self, task_id: str, operations: list[dict[str, Any]]) -> dict[str, int]:
         task = await self.task(task_id)

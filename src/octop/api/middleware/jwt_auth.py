@@ -24,7 +24,8 @@ from octop.api.deps import (
     is_jwt_exempt_request,
     maybe_sliding_renew_token,
 )
-from octop.infra.errors import MossworkError
+from octop.infra.credits.guards import external_event_http_denied
+from octop.infra.errors import ErrorCode, MossworkError
 from octop.infra.utils.bounded_io import BoundedIO
 
 _INSTALL_ATTR = "_mosswork_jwt_auth_installed"
@@ -66,6 +67,15 @@ def install(app: Any, server: Any) -> None:
                     exc_info=exc,
                 )
             return JSONResponse(status_code=exc.status, content=exc.to_envelope())
+
+        user = request.state.mosswork_user
+        if external_event_http_denied(getattr(user, "role", ""), path):
+            denied = MossworkError(
+                ErrorCode.FORBIDDEN,
+                "server tool denied",
+                details={"reason": "server_tool_denied"},
+            )
+            return JSONResponse(status_code=denied.status, content=denied.to_envelope())
 
         response = await call_next(request)
         if raw is not None:

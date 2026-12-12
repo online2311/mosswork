@@ -575,7 +575,22 @@
     "CREDENTIAL_BROKER_DENIED": "凭证调用被拒绝：{reason}",
     "CREDENTIAL_FIELD_INVALID": "凭证字段填写无效：{reason}",
     "CREDENTIAL_SCOPE_DENIED": "无权以该方式创建或使用该凭证。",
-    "CREDENTIAL_DEPARTMENT_UNAVAILABLE": "组织架构服务不可用，部门凭证暂时无法使用或配置。"
+    "CREDENTIAL_DEPARTMENT_UNAVAILABLE": "组织架构服务不可用，部门凭证暂时无法使用或配置。",
+    "VOUCHER_NOT_FOUND": "二维码凭证或优惠码不存在。",
+    "VOUCHER_ALREADY_CLAIMED": "该伴手礼卡片已被其他手机号领取。",
+    "VOUCHER_ALREADY_REDEEMED": "优惠码已兑换，不能重复激活。",
+    "VOUCHER_EXPIRED": "活动已结束或优惠码已过期。",
+    "VOUCHER_REVOKED": "卡片或优惠码已被作废。",
+    "CAMPAIGN_INACTIVE": "活动未开始、已暂停或已结束。",
+    "CAMPAIGN_CLAIM_LIMIT_REACHED": "当前手机号已达到本活动限领次数。",
+    "CREDIT_EXHAUSTED": "Token 人民币额度已用尽，无法继续对话。",
+    "MODEL_PRICING_MISSING": "所选模型未配置计费单价，活动账号不能调用。",
+    "SMS_NOT_CONFIGURED": "服务端尚未完成短信配置。",
+    "VOUCHER_OWNER_MISMATCH": "该优惠码已绑定其他账号，不能代为兑换。",
+    "CREDIT_STREAM_LIMIT": "同时进行的对话过多，请等其中一路结束后再试。",
+    "SMS_RATE_LIMITED": "请求过于频繁，请稍后再试。",
+    "HANDOFF_INVALID": "登录链接已失效或已被使用。",
+    "CREDIT_ADJUST_INSUFFICIENT": "可用余额不足以扣回这笔调账。"
   },
   "desktop": {
     "install_log_deps": "正在安装 Python 依赖…",

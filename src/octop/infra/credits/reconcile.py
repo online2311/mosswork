@@ -1,0 +1,139 @@
+"""Activity reconciliation workbook. Conservation error is reported in micro-CNY."""
+
+from __future__ import annotations
+
+import io
+from typing import Any
+
+from openpyxl import Workbook
+
+from octop.infra.credits.billing import format_cny
+from octop.infra.db.pool import DatabasePool
+from octop.infra.errors import ErrorCode, MossworkError
+
+
+def build_reconciliation_xlsx(
+    db: DatabasePool, *, campaign_id: int | None, start: int | None, end: int | None
+) -> bytes:
+    with db.connect() as conn:
+        campaign = None
+        if campaign_id is not None:
+            campaign = conn.execute(
+                "SELECT * FROM promo_campaigns WHERE id = ?", (campaign_id,)
+            ).fetchone()
+            if campaign is None:
+                raise MossworkError(ErrorCode.NOT_FOUND, "campaign not found")
+        ledger_where, params = _window(campaign_id, start, end)
+        grants_where = "1 = 1"
+        grant_params: list[Any] = []
+        if campaign_id is not None:
+            grants_where = "campaign_id = ?"
+            grant_params.append(campaign_id)
+        ledger = conn.execute(
+            f"SELECT * FROM credit_ledger WHERE {ledger_where} ORDER BY created_at, id",
+            params,
+        ).fetchall()
+        grants = conn.execute(
+            f"SELECT * FROM credit_grants WHERE {grants_where} ORDER BY user_id, id",
+            grant_params,
+        ).fetchall()
+        by_model = conn.execute(
+            f"""
+            SELECT COALESCE(model_ref, '') AS model_ref,
+                   COALESCE(SUM(-delta_micro_cny), 0) AS spent
+            FROM credit_ledger
+            WHERE {ledger_where} AND kind = 'consume'
+            GROUP BY model_ref
+            ORDER BY spent DESC
+            """,
+            params,
+        ).fetchall()
+        users = conn.execute(
+            f"""
+            SELECT user_id,
+                   COALESCE(SUM(remaining_micro_cny), 0) AS remaining
+            FROM credit_grants
+            WHERE {grants_where} AND expired_at IS NULL
+            GROUP BY user_id
+            ORDER BY user_id
+            """,
+            grant_params,
+        ).fetchall()
+    delta = sum(int(row["delta_micro_cny"]) for row in ledger)
+    remaining = sum(int(row["remaining_micro_cny"]) for row in grants if row["expired_at"] is None)
+    # Full-history conservation uses every ledger row for the campaign, not a
+    # sliced window. A time window can exclude the opening redeem entry.
+    book = Workbook()
+    overview = book.active
+    overview.title = "overview"
+    overview.append(["field", "value"])
+    overview.append(["campaign_id", campaign_id or ""])
+    overview.append(["campaign_slug", "" if campaign is None else campaign["slug"]])
+    overview.append(["ledger_delta_micro_cny", delta])
+    overview.append(["active_remaining_micro_cny", remaining])
+    overview.append(["conservation_error_micro_cny", delta - remaining])
+    overview.append(["issued_cny", format_cny(sum(int(row["initial_micro_cny"]) for row in grants))])
+    overview.append(["remaining_cny", format_cny(remaining)])
+
+    balances = book.create_sheet("balances")
+    balances.append(["user_id", "remaining_micro_cny", "remaining_cny"])
+    for row in users:
+        amount = int(row["remaining"])
+        balances.append([int(row["user_id"]), amount, format_cny(amount)])
+
+    models = book.create_sheet("models")
+    models.append(["model_ref", "spent_micro_cny", "spent_cny"])
+    for row in by_model:
+        spent = int(row["spent"])
+        models.append([row["model_ref"], spent, format_cny(spent)])
+
+    raw = book.create_sheet("ledger")
+    raw.append(
+        [
+            "id",
+            "user_id",
+            "grant_id",
+            "kind",
+            "delta_micro_cny",
+            "balance_after_micro_cny",
+            "model_ref",
+            "usage_log_id",
+            "created_at",
+            "meta_json",
+        ]
+    )
+    for row in ledger:
+        raw.append(
+            [
+                int(row["id"]),
+                int(row["user_id"]),
+                row["grant_id"],
+                row["kind"],
+                int(row["delta_micro_cny"]),
+                int(row["balance_after_micro_cny"]),
+                row["model_ref"],
+                row["usage_log_id"],
+                int(row["created_at"]),
+                row["meta_json"],
+            ]
+        )
+    blob = io.BytesIO()
+    book.save(blob)
+    return blob.getvalue()
+
+
+def _window(
+    campaign_id: int | None, start: int | None, end: int | None
+) -> tuple[str, list[Any]]:
+    clauses = ["1 = 1"]
+    params: list[Any] = []
+    if campaign_id is not None:
+        clauses.append("campaign_id = ?")
+        params.append(campaign_id)
+    if start is not None:
+        clauses.append("created_at >= ?")
+        params.append(start)
+    if end is not None:
+        clauses.append("created_at <= ?")
+        params.append(end)
+    return " AND ".join(clauses), params

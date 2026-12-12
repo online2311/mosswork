@@ -6,6 +6,7 @@ import { visibleConversations } from "../pages/Messaging/communicationUi";
 import { useCommunication } from "../pages/Messaging/hooks/CommunicationContext";
 import type { TFunction } from "i18next";
 import AvatarDropdown from "../components/AvatarDropdown";
+import CreditBadge from "../components/CreditBadge";
 import BrandLockup from "../components/BrandLockup";
 import { ChevronDown, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
 import { useLayoutMode } from "../context/LayoutModeContext";
@@ -548,6 +549,7 @@ export default function Sidebar({
         justifyContent: isRailCollapsed ? "center" : "stretch",
       }}
     >
+      <CreditBadge />
       <AvatarDropdown
         user={user}
         onUserChange={setUser}
