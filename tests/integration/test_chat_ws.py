@@ -287,7 +287,7 @@ async def test_im_approval_resumes_original_execution(env: Any, monkeypatch, rep
     ]
     resumed = []
 
-    async def resume(agent, thread, decisions):
+    async def resume(agent, thread, decisions, *, user_id=None):
         active = current_execution.get()
         assert active is not None and active.run["thread_id"] == thread
         resumed.append((active.run["run_id"], decisions))

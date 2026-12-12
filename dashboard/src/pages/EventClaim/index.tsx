@@ -6,6 +6,11 @@ import { Ban, CalendarX, Check, Copy, Link2Off, UserX } from "lucide-react";
 import BrandLockup from "../../components/BrandLockup";
 import { request } from "../../api/request";
 import { message } from "../../utils/antdMessage";
+import {
+  apiErrorMessage,
+  isNotFoundApiError,
+  parseApiError,
+} from "../../utils/apiError";
 import loginStyles from "../Login/Login.module.less";
 import styles from "./index.module.less";
 
@@ -68,16 +73,25 @@ export default function EventClaimPage() {
   const [busy, setBusy] = useState(false);
   const [cooldown, setCooldown] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [missing, setMissing] = useState(false);
   const widgetId = useRef<string | undefined>(undefined);
 
   useEffect(() => {
-    void request<VoucherView>(`/api/public/events/vouchers/${qrToken}`)
+    void request<VoucherView>(`/public/events/vouchers/${qrToken}`)
       .then(setView)
-      .catch((exc: unknown) =>
-        setError(
-          exc instanceof Error ? exc.message : t("eventClaim.invalidBody"),
-        ),
-      );
+      .catch((exc: unknown) => {
+        const parsed = parseApiError(exc);
+        if (
+          parsed?.code === "VOUCHER_NOT_FOUND" ||
+          parsed?.code === "NOT_FOUND" ||
+          isNotFoundApiError(exc)
+        ) {
+          setMissing(true);
+          setError("");
+          return;
+        }
+        setError(apiErrorMessage(exc, t("eventClaim.invalidBody"), t));
+      });
   }, [qrToken, t]);
 
   useEffect(() => {
@@ -124,7 +138,7 @@ export default function EventClaimPage() {
     setBusy(true);
     setError("");
     try {
-      await request("/api/auth/phone/send-code", {
+      await request("/auth/phone/send-code", {
         method: "POST",
         body: JSON.stringify({
           phone,
@@ -135,7 +149,7 @@ export default function EventClaimPage() {
       setCooldown(60);
       resetCaptcha();
     } catch (exc: unknown) {
-      setError(exc instanceof Error ? exc.message : t("eventClaim.sendFailed"));
+      setError(apiErrorMessage(exc, t("eventClaim.sendFailed"), t));
       resetCaptcha();
     } finally {
       setBusy(false);
@@ -146,7 +160,7 @@ export default function EventClaimPage() {
     setBusy(true);
     setError("");
     try {
-      const payload = await request<ClaimResult>("/api/public/events/claim", {
+      const payload = await request<ClaimResult>("/public/events/claim", {
         method: "POST",
         body: JSON.stringify({
           qr_token: qrToken,
@@ -157,9 +171,7 @@ export default function EventClaimPage() {
       });
       setResult(payload);
     } catch (exc: unknown) {
-      setError(
-        exc instanceof Error ? exc.message : t("eventClaim.claimFailed"),
-      );
+      setError(apiErrorMessage(exc, t("eventClaim.claimFailed"), t));
     } finally {
       setBusy(false);
     }
@@ -184,7 +196,7 @@ export default function EventClaimPage() {
     if (status === "revoked") exception = "revoked";
     else if (blocked) exception = "ended";
     else if (takenByOther) exception = "claimed";
-    else if (!view && error) exception = "invalid";
+    else if (!view && (error || missing)) exception = "invalid";
   }
 
   const exceptionCopy: Record<
@@ -208,7 +220,9 @@ export default function EventClaimPage() {
     },
     invalid: {
       title: t("eventClaim.invalidTitle"),
-      body: error || t("eventClaim.invalidBody"),
+      body: missing
+        ? t("eventClaim.invalidBody")
+        : error || t("eventClaim.invalidBody"),
       icon: Link2Off,
     },
   };

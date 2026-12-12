@@ -1,3 +1,4 @@
+import { notifyCreditsChanged } from "@/utils/creditEvents";
 import {
   captureUiContext,
   isUiContextCurrent,
@@ -2539,6 +2540,7 @@ function finalizeStreamingMessages(
   state.streamMsg = "";
   state.streamId = "";
   state.streamBlockType = "";
+  notifyCreditsChanged();
 }
 
 function parseHitlRequest(raw: Record<string, unknown>) {

@@ -55,7 +55,19 @@ type PricingRow = {
   model_ref: string;
   input_cny_per_1m: string;
   output_cny_per_1m: string;
+  cache_read_cny_per_1m: string;
+  cache_write_cny_per_1m: string;
   enabled: boolean;
+};
+
+type Voucher = {
+  id: number;
+  batch_no: string;
+  voucher_code: string;
+  status: string;
+  claimed_by_user_id: number | null;
+  claimed_at: number | null;
+  redeemed_at: number | null;
 };
 
 type PricingPayload = { items: PricingRow[]; catalog: CatalogItem[] };
@@ -142,6 +154,9 @@ export default function AdminPromosPage() {
   const [priceTarget, setPriceTarget] = useState<CatalogItem | null>(null);
   const [busy, setBusy] = useState(false);
   const [testResult, setTestResult] = useState("");
+  const [vouchers, setVouchers] = useState<Voucher[]>([]);
+  const [voucherTick, setVoucherTick] = useState(0);
+  const [revokeTarget, setRevokeTarget] = useState<Voucher | null>(null);
 
   const fail = useCallback(
     (exc: unknown, fallback: string) => {
@@ -154,14 +169,14 @@ export default function AdminPromosPage() {
 
   const reload = useCallback(async () => {
     const payload = await request<{ items: Campaign[] }>(
-      "/api/admin/promos/campaigns",
+      "/admin/promos/campaigns",
     );
     setCampaigns(payload.items);
     setLoadError("");
   }, []);
 
   const loadPricing = useCallback(async () => {
-    const payload = await request<PricingPayload>("/api/admin/pricing");
+    const payload = await request<PricingPayload>("/admin/pricing");
     setCatalog(payload.catalog ?? []);
     setPrices(payload.items ?? []);
   }, []);
@@ -172,7 +187,7 @@ export default function AdminPromosPage() {
       setCatalog([]);
       setPrices([]);
     });
-    void request<SmsConfig>("/api/admin/sms-config")
+    void request<SmsConfig>("/admin/sms-config")
       .then(setSms)
       .catch(() => setSms(null));
   }, [fail, loadPricing, reload, t]);
@@ -199,15 +214,28 @@ export default function AdminPromosPage() {
   }, [range]);
 
   const loadOverview = useCallback(async () => {
-    const campaign = selected == null ? "" : `campaign_id=${selected}`;
-    const query = [campaign, rangeQuery.replace(/^&/, "")]
-      .filter(Boolean)
-      .join("&");
-    const payload = await request<Overview>(
-      `/api/admin/promos/reconciliation${query ? `?${query}` : ""}`,
-    );
+    const query = rangeQuery.replace(/^&/, "");
+    const path =
+      selected == null
+        ? `/admin/promos/reconciliation${query ? `?${query}` : ""}`
+        : `/admin/promos/campaigns/${selected}/reconciliation${
+            query ? `?${query}` : ""
+          }`;
+    const payload = await request<Overview>(path);
     setOverview(payload);
   }, [rangeQuery, selected]);
+
+  useEffect(() => {
+    if (selected == null) {
+      setVouchers([]);
+      return;
+    }
+    void request<{ items: Voucher[] }>(
+      `/admin/promos/campaigns/${selected}/vouchers`,
+    )
+      .then((payload) => setVouchers(payload.items))
+      .catch((exc: unknown) => fail(exc, t("promos.loadFailed")));
+  }, [fail, selected, t, voucherTick]);
 
   useEffect(() => {
     if (activeTab !== "reconcile") return;
@@ -226,6 +254,22 @@ export default function AdminPromosPage() {
     return status;
   };
 
+  const voucherLabel = (status: string) => {
+    if (status === "unclaimed") return t("promos.voucherUnclaimed");
+    if (status === "claimed") return t("promos.voucherClaimed");
+    if (status === "redeemed") return t("promos.voucherRedeemed");
+    if (status === "expired") return t("promos.voucherExpired");
+    if (status === "revoked") return t("promos.voucherRevoked");
+    return status;
+  };
+
+  const voucherColor = (status: string) => {
+    if (status === "unclaimed") return "processing";
+    if (status === "claimed" || status === "redeemed") return "success";
+    if (status === "expired" || status === "revoked") return "error";
+    return "default";
+  };
+
   const kindLabel = (kind: string) => {
     if (kind === "redeem") return t("credits.kindRedeem");
     if (kind === "consume") return t("credits.kindConsume");
@@ -240,12 +284,12 @@ export default function AdminPromosPage() {
     try {
       if (format === "xlsx") {
         await download(
-          `/api/admin/promos/reconciliation/export.xlsx?campaign_id=${selected}${rangeQuery}`,
+          `/admin/promos/reconciliation/export.xlsx?campaign_id=${selected}${rangeQuery}`,
           "reconciliation.xlsx",
         );
       } else {
         await download(
-          `/api/admin/promos/campaigns/${selected}/vouchers/export?format=${format}`,
+          `/admin/promos/campaigns/${selected}/vouchers/export?format=${format}`,
           format === "csv" ? "vouchers.csv" : "vouchers.zip",
         );
       }
@@ -378,11 +422,50 @@ export default function AdminPromosPage() {
             >
               {t("promos.exportExcel")}
             </Button>
-            <Button danger onClick={() => setRevokeOpen(true)}>
-              {t("promos.revoke")}
-            </Button>
           </div>
         </div>
+      ) : null}
+      {selectedCampaign ? (
+        <Table
+          rowKey="id"
+          dataSource={vouchers}
+          pagination={{ pageSize: 20, hideOnSinglePage: true }}
+          locale={{
+            emptyText: <Empty description={t("promos.vouchersEmpty")} />,
+          }}
+          columns={[
+            { title: t("promos.colCode"), dataIndex: "voucher_code" },
+            { title: t("promos.batchNo"), dataIndex: "batch_no" },
+            {
+              title: t("promos.colStatus"),
+              dataIndex: "status",
+              render: (status: string) => (
+                <Tag color={voucherColor(status)}>{voucherLabel(status)}</Tag>
+              ),
+            },
+            {
+              title: t("promos.colUser"),
+              dataIndex: "claimed_by_user_id",
+              render: (value: number | null) => value ?? "—",
+            },
+            {
+              title: t("common.actions"),
+              render: (_value, row: Voucher) =>
+                row.status === "unclaimed" || row.status === "claimed" ? (
+                  <Button
+                    type="link"
+                    danger
+                    onClick={() => {
+                      setRevokeTarget(row);
+                      setRevokeOpen(true);
+                    }}
+                  >
+                    {t("promos.revoke")}
+                  </Button>
+                ) : null,
+            },
+          ]}
+        />
       ) : null}
     </div>
   );
@@ -537,86 +620,93 @@ export default function AdminPromosPage() {
         title={t("promos.tabs.sms")}
         description={t("promos.smsHint")}
       />
-      <Form
-        key={sms?.provider ?? "sms"}
-        layout="vertical"
-        initialValues={{
-          provider: sms?.provider === "mock" ? "mock" : "tencent",
-          sdk_app_id: sms?.sdk_app_id ?? "",
-          sign_name: sms?.sign_name ?? "",
-          template_id: sms?.template_id ?? "",
-          region: sms?.region || "ap-guangzhou",
-        }}
-        onFinish={(values: Record<string, string>) => {
-          const body = {
-            ...values,
-            secret_id: values.secret_id || null,
-            secret_key: values.secret_key || null,
-          };
-          void request<SmsConfig>("/api/admin/sms-config", {
-            method: "PUT",
-            body: JSON.stringify(body),
-          })
-            .then((saved) => {
-              setSms(saved);
-              message.success(t("promos.smsSaved"));
+      {sms == null ? (
+        <Empty description={t("promos.smsLoading")} />
+      ) : (
+        <Form
+          key={sms.provider}
+          layout="vertical"
+          initialValues={{
+            provider:
+              sms.provider === "mock" || sms.provider === "tencent"
+                ? sms.provider
+                : undefined,
+            sdk_app_id: sms.sdk_app_id ?? "",
+            sign_name: sms.sign_name ?? "",
+            template_id: sms.template_id ?? "",
+            region: sms.region || "ap-guangzhou",
+          }}
+          onFinish={(values: Record<string, string>) => {
+            const body = {
+              ...values,
+              secret_id: values.secret_id || null,
+              secret_key: values.secret_key || null,
+            };
+            void request<SmsConfig>("/admin/sms-config", {
+              method: "PUT",
+              body: JSON.stringify(body),
             })
-            .catch((exc: unknown) => fail(exc, t("common.saveFailed")));
-        }}
-      >
-        <Typography.Title level={5}>
-          {t("promos.smsGroupDelivery")}
-        </Typography.Title>
-        <Form.Item name="provider" label={t("promos.smsProvider")}>
-          <Select
-            options={[
-              { value: "tencent", label: "Tencent Cloud SMS" },
-              { value: "mock", label: "Mock" },
-            ]}
-          />
-        </Form.Item>
-        <Form.Item name="sdk_app_id" label={t("promos.smsAppId")}>
-          <Input />
-        </Form.Item>
-        <Form.Item name="sign_name" label={t("promos.smsSign")}>
-          <Input />
-        </Form.Item>
-        <Form.Item name="template_id" label={t("promos.smsTemplate")}>
-          <Input />
-        </Form.Item>
-        <Form.Item name="region" label={t("promos.smsRegion")}>
-          <Input />
-        </Form.Item>
-        <Typography.Title level={5}>
-          {t("promos.smsGroupSecrets")}
-        </Typography.Title>
-        <Form.Item name="secret_id" label={t("promos.smsSecretId")}>
-          <Input.Password
-            autoComplete="new-password"
-            placeholder={sms?.secret_id_set ? t("promos.smsSecretKept") : ""}
-          />
-        </Form.Item>
-        {sms?.secret_id_set ? (
-          <p className={styles.secretNote}>{t("promos.smsSecretKept")}</p>
-        ) : null}
-        <Form.Item name="secret_key" label={t("promos.smsSecretKey")}>
-          <Input.Password
-            autoComplete="new-password"
-            placeholder={sms?.secret_key_set ? t("promos.smsSecretKept") : ""}
-          />
-        </Form.Item>
-        {sms?.secret_key_set ? (
-          <p className={styles.secretNote}>{t("promos.smsSecretKept")}</p>
-        ) : null}
-        <Button htmlType="submit" type="primary">
-          {t("promos.smsSave")}
-        </Button>
-      </Form>
+              .then((saved) => {
+                setSms(saved);
+                message.success(t("promos.smsSaved"));
+              })
+              .catch((exc: unknown) => fail(exc, t("common.saveFailed")));
+          }}
+        >
+          <Typography.Title level={5}>
+            {t("promos.smsGroupDelivery")}
+          </Typography.Title>
+          <Form.Item name="provider" label={t("promos.smsProvider")}>
+            <Select
+              options={[
+                { value: "tencent", label: "Tencent Cloud SMS" },
+                { value: "mock", label: "Mock" },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item name="sdk_app_id" label={t("promos.smsAppId")}>
+            <Input />
+          </Form.Item>
+          <Form.Item name="sign_name" label={t("promos.smsSign")}>
+            <Input />
+          </Form.Item>
+          <Form.Item name="template_id" label={t("promos.smsTemplate")}>
+            <Input />
+          </Form.Item>
+          <Form.Item name="region" label={t("promos.smsRegion")}>
+            <Input />
+          </Form.Item>
+          <Typography.Title level={5}>
+            {t("promos.smsGroupSecrets")}
+          </Typography.Title>
+          <Form.Item name="secret_id" label={t("promos.smsSecretId")}>
+            <Input.Password
+              autoComplete="new-password"
+              placeholder={sms?.secret_id_set ? t("promos.smsSecretKept") : ""}
+            />
+          </Form.Item>
+          {sms?.secret_id_set ? (
+            <p className={styles.secretNote}>{t("promos.smsSecretKept")}</p>
+          ) : null}
+          <Form.Item name="secret_key" label={t("promos.smsSecretKey")}>
+            <Input.Password
+              autoComplete="new-password"
+              placeholder={sms?.secret_key_set ? t("promos.smsSecretKept") : ""}
+            />
+          </Form.Item>
+          {sms?.secret_key_set ? (
+            <p className={styles.secretNote}>{t("promos.smsSecretKept")}</p>
+          ) : null}
+          <Button htmlType="submit" type="primary">
+            {t("promos.smsSave")}
+          </Button>
+        </Form>
+      )}
       <Form
         layout="vertical"
         onFinish={(values: { phone: string }) => {
           setTestResult("");
-          void request("/api/admin/sms-config/test", {
+          void request("/admin/sms-config/test", {
             method: "POST",
             body: JSON.stringify({ phone: values.phone }),
           })
@@ -688,9 +778,11 @@ export default function AdminPromosPage() {
             valid_days: 365,
             auto_redeem_on_claim: true,
             status: "active",
+            max_claims_per_user: 1,
+            grant_model_refs: [],
           }}
           onFinish={(values: Record<string, unknown>) => {
-            void request<Campaign>("/api/admin/promos/campaigns", {
+            void request<Campaign>("/admin/promos/campaigns", {
               method: "POST",
               body: JSON.stringify(values),
             })
@@ -725,6 +817,22 @@ export default function AdminPromosPage() {
           </Form.Item>
           <Form.Item name="valid_days" label={t("promos.validDays")}>
             <InputNumber min={1} style={{ width: "100%" }} />
+          </Form.Item>
+          <Form.Item
+            name="max_claims_per_user"
+            label={t("promos.maxClaims")}
+            rules={[{ required: true }]}
+          >
+            <InputNumber min={1} style={{ width: "100%" }} />
+          </Form.Item>
+          <Form.Item name="grant_model_refs" label={t("promos.grantModels")}>
+            <Select
+              mode="multiple"
+              options={catalog.map((item) => ({
+                value: item.ref,
+                label: item.ref,
+              }))}
+            />
           </Form.Item>
           <Form.Item name="status" label={t("promos.status")}>
             <Select
@@ -762,22 +870,20 @@ export default function AdminPromosPage() {
       >
         <Form
           layout="vertical"
-          initialValues={{ count: 10, batch_no: "BATCH-A", code_prefix: "YSS" }}
+          initialValues={{ count: 10, batch_no: "BATCH-A", code_prefix: "" }}
           onFinish={(values: {
             count: number;
             batch_no: string;
             code_prefix: string;
           }) => {
             if (selected == null) return;
-            void request(
-              `/api/admin/promos/campaigns/${selected}/vouchers/batch`,
-              {
-                method: "POST",
-                body: JSON.stringify(values),
-              },
-            )
+            void request(`/admin/promos/campaigns/${selected}/vouchers/batch`, {
+              method: "POST",
+              body: JSON.stringify(values),
+            })
               .then(async () => {
                 setBatchOpen(false);
+                setVoucherTick((value) => value + 1);
                 message.success(t("promos.batchOk", { count: values.count }));
                 await reload();
               })
@@ -798,8 +904,12 @@ export default function AdminPromosPage() {
           >
             <Input />
           </Form.Item>
-          <Form.Item name="code_prefix" label={t("promos.batchPrefix")}>
-            <Input />
+          <Form.Item
+            name="code_prefix"
+            label={t("promos.batchPrefix")}
+            rules={[{ required: true, message: t("promos.batchPrefix") }]}
+          >
+            <Input placeholder={t("promos.batchPrefixHint")} />
           </Form.Item>
           <Space>
             <Button onClick={() => setBatchOpen(false)}>
@@ -821,36 +931,31 @@ export default function AdminPromosPage() {
         <Alert
           type="warning"
           showIcon
-          message={t("promos.revokeConfirm")}
+          message={t("promos.revokeConfirm", {
+            code: revokeTarget?.voucher_code ?? "",
+          })}
           style={{ marginBottom: 16 }}
         />
         <Form
           layout="vertical"
-          onFinish={(values: { voucher_id: number; note?: string }) => {
-            void request(
-              `/api/admin/promos/vouchers/${values.voucher_id}/revoke`,
-              {
-                method: "POST",
-                body: JSON.stringify({
-                  note: values.note || "operator revoke",
-                }),
-              },
-            )
+          onFinish={(values: { note?: string }) => {
+            if (revokeTarget == null) return;
+            void request(`/admin/promos/vouchers/${revokeTarget.id}/revoke`, {
+              method: "POST",
+              body: JSON.stringify({
+                note: values.note || "operator revoke",
+              }),
+            })
               .then(async () => {
                 setRevokeOpen(false);
+                setRevokeTarget(null);
+                setVoucherTick((value) => value + 1);
                 message.success(t("promos.revokeOk"));
                 await reload();
               })
               .catch((exc: unknown) => fail(exc, t("promos.loadFailed")));
           }}
         >
-          <Form.Item
-            name="voucher_id"
-            label={t("promos.revokeId")}
-            rules={[{ required: true }]}
-          >
-            <InputNumber min={1} style={{ width: "100%" }} />
-          </Form.Item>
           <Form.Item name="note" label={t("promos.revokeNote")}>
             <Input.TextArea rows={3} />
           </Form.Item>
@@ -877,13 +982,18 @@ export default function AdminPromosPage() {
             model_ref: priceTarget?.ref ?? "",
             input_cny_per_1m: existingPrice?.input_cny_per_1m ?? "",
             output_cny_per_1m: existingPrice?.output_cny_per_1m ?? "",
+            cache_read_cny_per_1m: existingPrice?.cache_read_cny_per_1m ?? "0",
+            cache_write_cny_per_1m:
+              existingPrice?.cache_write_cny_per_1m ?? "0",
           }}
           onFinish={(values: {
             model_ref: string;
             input_cny_per_1m: string;
             output_cny_per_1m: string;
+            cache_read_cny_per_1m: string;
+            cache_write_cny_per_1m: string;
           }) => {
-            void request("/api/admin/pricing", {
+            void request("/admin/pricing", {
               method: "PUT",
               body: JSON.stringify(values),
             })
@@ -912,6 +1022,20 @@ export default function AdminPromosPage() {
           <Form.Item
             name="output_cny_per_1m"
             label={t("promos.pricingOutput")}
+            rules={[{ required: true }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="cache_read_cny_per_1m"
+            label={t("promos.pricingCacheRead")}
+            rules={[{ required: true }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="cache_write_cny_per_1m"
+            label={t("promos.pricingCacheWrite")}
             rules={[{ required: true }]}
           >
             <Input />

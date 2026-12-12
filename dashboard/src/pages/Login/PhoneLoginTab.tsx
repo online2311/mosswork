@@ -52,7 +52,7 @@ export default function PhoneLoginTab() {
 
   useEffect(() => {
     void request<{ provider: string; site_key?: string; mock?: boolean }>(
-      "/api/auth/phone/captcha",
+      "/auth/phone/captcha",
     )
       .then((config) => {
         setCaptchaMode(config.mock ? "mock" : config.provider);
@@ -86,7 +86,7 @@ export default function PhoneLoginTab() {
     if (!token || consumedHandoffs.has(token)) return () => meta.remove();
     consumedHandoffs.add(token);
     void request<Handoff>(
-      `/api/auth/phone/handoff?handoff_token=${encodeURIComponent(token)}`,
+      `/auth/phone/handoff?handoff_token=${encodeURIComponent(token)}`,
     )
       .then((payload) => {
         setPhone(payload.phone);
@@ -107,7 +107,7 @@ export default function PhoneLoginTab() {
     setBusy(true);
     setError("");
     try {
-      await request("/api/auth/phone/send-code", {
+      await request("/auth/phone/send-code", {
         method: "POST",
         body: JSON.stringify({
           phone,
@@ -132,13 +132,13 @@ export default function PhoneLoginTab() {
     setBusy(true);
     setError("");
     try {
-      const payload = await request<LoginResult>("/api/auth/phone/login", {
+      const payload = await request<LoginResult>("/auth/phone/login", {
         method: "POST",
         body: JSON.stringify({ phone, code }),
       });
       setAuthToken(payload.access_token, true);
       if (voucher) {
-        await request("/api/credits/redeem", {
+        await request("/credits/redeem", {
           method: "POST",
           body: JSON.stringify({ voucher_code: voucher }),
         }).catch(() => undefined);

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from octop.api.deps import current_user, get_server, require_admin
 from octop.infra.agents.experts.default_agent import try_bootstrap_default_agent
@@ -33,14 +34,36 @@ class RedeemBody(BaseModel):
     voucher_code: str = Field(min_length=4, max_length=64)
 
 
+def _non_negative_cny(value: str) -> str:
+    try:
+        amount = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError("invalid amount") from exc
+    if amount < 0:
+        raise ValueError("amount must be non-negative")
+    return value
+
+
 class PricingBody(BaseModel):
     model_ref: str = Field(min_length=1, max_length=200)
     input_cny_per_1m: str
     output_cny_per_1m: str = "0"
-    cache_read_cny_per_1m: str = "0"
-    cache_write_cny_per_1m: str = "0"
+    cache_read_cny_per_1m: str | None = None
+    cache_write_cny_per_1m: str | None = None
     effective_from: int | None = None
     enabled: bool = True
+
+    @field_validator(
+        "input_cny_per_1m",
+        "output_cny_per_1m",
+        "cache_read_cny_per_1m",
+        "cache_write_cny_per_1m",
+    )
+    @classmethod
+    def _prices_are_non_negative(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _non_negative_cny(value)
 
 
 class SmsConfigBody(BaseModel):
@@ -129,13 +152,21 @@ async def put_pricing(
     user: User = Depends(require_admin()),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
+    current = {item["model_ref"]: item for item in list_pricing(server.services.db)}
+    prior = current.get(body.model_ref)
+    cache_read = body.cache_read_cny_per_1m
+    cache_write = body.cache_write_cny_per_1m
+    if cache_read is None:
+        cache_read = str(prior["cache_read_cny_per_1m"]) if prior else "0"
+    if cache_write is None:
+        cache_write = str(prior["cache_write_cny_per_1m"]) if prior else "0"
     upsert_pricing(
         server.services.db,
         model_ref=body.model_ref,
         input_micro=cny_to_micro(body.input_cny_per_1m),
         output_micro=cny_to_micro(body.output_cny_per_1m),
-        cache_read_micro=cny_to_micro(body.cache_read_cny_per_1m),
-        cache_write_micro=cny_to_micro(body.cache_write_cny_per_1m),
+        cache_read_micro=cny_to_micro(cache_read),
+        cache_write_micro=cny_to_micro(cache_write),
         effective_from=body.effective_from if body.effective_from is not None else now_ts(),
         enabled=body.enabled,
         actor_id=user.id,

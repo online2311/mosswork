@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -26,7 +27,7 @@ from octop.infra.company_runtime import CHECKPOINT_FORMAT, PROTOCOL_VERSION
 from octop.infra.company_runtime.compatibility import validated_snapshot
 from octop.infra.company_runtime.model_context import model_token_limits
 from octop.infra.credits.billing import settle_usage
-from octop.infra.credits.guards import assert_server_tools, begin_billed_stream, release_stream
+from octop.infra.credits.guards import begin_billed_stream, release_stream, visible_event_tools
 from octop.infra.db.repos.company_runtime import CompanyRuntimeRepo, RuntimeConflict, encode
 from octop.infra.db.repos.execution import ExecutionConflict
 from octop.infra.db.repos.thread_messages import ThreadMessageInput
@@ -37,6 +38,8 @@ from octop.infra.users.resource_policy import (
 )
 from octop.infra.utils.asyncio import offload
 from octop.infra.utils.stream_timeout import bounded_stream
+
+logger = logging.getLogger(__name__)
 
 
 def denied(reason: str, status: int = 409) -> MossworkError:
@@ -587,7 +590,11 @@ class CompanyRuntimeService:
             if updates:
                 model = model.model_copy(update=updates)
         if body.get("tools"):
-            model = model.bind_tools(body["tools"])
+            visible = await offload(
+                visible_event_tools, self.services.db, self.owner, body.get("tools")
+            )
+            if visible:
+                model = model.bind_tools(visible)
         settings = agent_model_settings(snapshot.get("runtime_settings", {}))
         if settings:
             model = model.bind(**settings)
@@ -657,7 +664,6 @@ class CompanyRuntimeService:
                     else "max_tokens": output
                 }
             )
-        await offload(assert_server_tools, self.services.db, self.owner, body.get("tools"))
         held_stream = await offload(begin_billed_stream, self.services.db, self.owner, ref)
         try:
             next_check = 0.0
@@ -704,7 +710,9 @@ class CompanyRuntimeService:
                 output_tokens = int(usage.get("output_tokens", 0))
                 cache_read_tokens = int(details.get("cache_read") or 0)
                 cache_write_tokens = int(details.get("cache_creation") or 0)
-                uncached_input_tokens = max(0, input_tokens - cache_read_tokens - cache_write_tokens)
+                uncached_input_tokens = max(
+                    0, input_tokens - cache_read_tokens - cache_write_tokens
+                )
                 usage_id = await offload(
                     self.services.usage_repo.record,
                     agent_id=task["agent_id"],
@@ -719,7 +727,7 @@ class CompanyRuntimeService:
                     cache_write_tokens=cache_write_tokens,
                     **({"execution_id": shared["run_id"]} if shared is not None else {}),
                 )
-                with suppress(Exception):
+                try:
                     await offload(
                         settle_usage,
                         self.services.db,
@@ -731,6 +739,15 @@ class CompanyRuntimeService:
                         cache_write_tokens=cache_write_tokens,
                         output_tokens=output_tokens,
                     )
+                except Exception:
+                    logger.error(
+                        "credit settlement failed user_id=%s usage_log_id=%s model=%s",
+                        self.owner,
+                        usage_id,
+                        ref,
+                        exc_info=True,
+                    )
+                    raise
 
     async def checkpoints(self, task_id: str, operations: list[dict[str, Any]]) -> dict[str, int]:
         task = await self.task(task_id)

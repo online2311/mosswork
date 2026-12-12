@@ -6,6 +6,7 @@ import { request } from "../api/request";
 import { apiErrorMessage } from "../utils/apiError";
 import { message } from "../utils/antdMessage";
 import { useServerTimezone } from "../hooks/useServerTimezone";
+import { CREDITS_CHANGED_EVENT } from "../utils/creditEvents";
 import { formatServerDateTime } from "../utils/formatMessageTime";
 import styles from "./CreditBadge.module.less";
 
@@ -68,7 +69,7 @@ export default function CreditBadge({
   const [redeeming, setRedeeming] = useState(false);
 
   const reload = useCallback(() => {
-    void request<Summary>("/api/credits/summary")
+    void request<Summary>("/credits/summary")
       .then((payload) => {
         setSummary(payload);
         const pending = payload.pending_vouchers[0];
@@ -84,7 +85,7 @@ export default function CreditBadge({
             okText: t("credits.activateOk"),
             cancelText: t("common.cancel"),
             onOk: () =>
-              request("/api/credits/redeem", {
+              request("/credits/redeem", {
                 method: "POST",
                 body: JSON.stringify({ voucher_code: pending.voucher_code }),
               })
@@ -105,17 +106,20 @@ export default function CreditBadge({
   }, [t]);
 
   function loadLedger(nextPage: number) {
-    void request<Ledger>(
-      `/api/credits/ledger?page=${nextPage}&page_size=20`,
-    ).then((payload) => {
-      setLedger(payload.items);
-      setTotal(payload.total);
-      setPage(payload.page);
-    });
+    void request<Ledger>(`/credits/ledger?page=${nextPage}&page_size=20`).then(
+      (payload) => {
+        setLedger(payload.items);
+        setTotal(payload.total);
+        setPage(payload.page);
+      },
+    );
   }
 
   useEffect(() => {
     reload();
+    const onChange = () => reload();
+    window.addEventListener(CREDITS_CHANGED_EVENT, onChange);
+    return () => window.removeEventListener(CREDITS_CHANGED_EVENT, onChange);
   }, [reload]);
 
   if (!summary?.billing_enabled) return null;
@@ -197,7 +201,7 @@ export default function CreditBadge({
               const voucher = code.trim();
               if (!voucher) return;
               setRedeeming(true);
-              void request("/api/credits/redeem", {
+              void request("/credits/redeem", {
                 method: "POST",
                 body: JSON.stringify({ voucher_code: voucher }),
               })

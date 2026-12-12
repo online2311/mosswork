@@ -6,6 +6,8 @@ import os
 import threading
 from typing import Any
 
+from octop.infra.agents.settings.tool_catalog import BUILTIN_TOOL_CATALOG
+from octop.infra.backend.isolation import HOST_TOOLS, isolation_enabled
 from octop.infra.credits.billing import (
     PLUGIN_PREFIX,
     assert_credit_precheck,
@@ -19,17 +21,25 @@ from octop.infra.utils.asyncio import offload
 
 EXTERNAL_EVENT_ROLE = "external_event_user"
 
-_SERVER_MARKERS = (
-    "shell",
-    "bash",
-    "filesystem",
-    "read_file",
-    "write_file",
-    "edit_file",
-    "execute_command",
-    "run_command",
-    "terminal",
+# Pure conversation tools. They do not touch the control-plane filesystem or shell.
+_CONVERSATION_TOOLS = frozenset({"ask_user_question", "current_time", "write_todos"})
+
+# Workspace tools that run inside IsolatedDockerSandbox only.
+# When isolation is off they must not fall back to the control-plane container.
+_SANDBOX_WORKSPACE_TOOLS = frozenset(
+    {
+        "execute",
+        "ls",
+        "glob",
+        "grep",
+        "read_file",
+        "write_file",
+        "edit_file",
+    }
 )
+
+# Host shell names. These are never the sandbox workspace tool (that name is execute).
+_HOST_SHELL_ALIASES = frozenset({"shell", "bash", "terminal"})
 _PLUGIN_TOOLS = {
     "web_search": "web_search",
     "company_web_search": "web_search",
@@ -104,9 +114,57 @@ def _tool_names(tools: Any) -> list[str]:
     return names
 
 
+def event_tool_base(name: str) -> str:
+    raw = name.strip().lower()
+    for separator in ("/", ".", ":"):
+        if separator in raw:
+            raw = raw.rsplit(separator, 1)[-1]
+    return raw
+
+
+def is_event_tool_allowed(name: str, *, isolated: bool | None = None) -> bool:
+    """Fail closed. Sandbox workspace tools are allowed only when isolation is on.
+
+    ``HOST_TOOLS`` and host shell aliases stay denied either way: they run in the
+    control-plane process, not in ``IsolatedDockerSandbox``.
+    """
+    base = event_tool_base(name)
+    if not base or base in HOST_TOOLS or base in _HOST_SHELL_ALIASES:
+        return False
+    if base in _CONVERSATION_TOOLS:
+        return True
+    sandbox = isolation_enabled() if isolated is None else isolated
+    return sandbox and base in _SANDBOX_WORKSPACE_TOOLS
+
+
 def is_server_tool(name: str) -> bool:
-    lowered = name.lower()
-    return any(marker in lowered for marker in _SERVER_MARKERS)
+    """True when an external event account must not run this tool."""
+    base = event_tool_base(name)
+    return bool(base) and not is_event_tool_allowed(name)
+
+
+def event_registration_denylist() -> frozenset[str]:
+    """Builtin names to hide when an external event account's tools are registered."""
+    denied = {entry.name for entry in BUILTIN_TOOL_CATALOG if not is_event_tool_allowed(entry.name)}
+    return frozenset(denied | HOST_TOOLS | _HOST_SHELL_ALIASES)
+
+
+def visible_event_tools(db: DatabasePool, user_id: int, tools: Any) -> list[Any]:
+    """Drop server tools from a model catalog. Other roles keep the original list."""
+    if not isinstance(tools, list):
+        return []
+    with db.connect() as conn:
+        external = is_external_event_user(conn, user_id)
+    if not external:
+        return list(tools)
+    return [tool for tool in tools if is_event_tool_allowed(_tool_label(tool))]
+
+
+def _tool_label(tool: Any) -> str:
+    if isinstance(tool, dict):
+        names = _tool_names([tool])
+        return names[0] if names else ""
+    return str(getattr(tool, "name", "") or "")
 
 
 def assert_server_tools(db: DatabasePool, user_id: int, tools: Any) -> None:
@@ -116,11 +174,12 @@ def assert_server_tools(db: DatabasePool, user_id: int, tools: Any) -> None:
     with db.connect() as conn:
         if not is_external_event_user(conn, user_id):
             return
-    if any(is_server_tool(name) for name in names):
+    denied = [name for name in names if is_server_tool(name)]
+    if denied:
         raise MossworkError(
             ErrorCode.FORBIDDEN,
             "server tool denied",
-            details={"reason": "server_tool_denied"},
+            details={"reason": "server_tool_denied", "tools": denied},
         )
 
 

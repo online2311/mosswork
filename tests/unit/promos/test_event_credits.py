@@ -11,8 +11,10 @@ from octop.infra.auth.phone_sms import PhoneSmsService
 from octop.infra.auth.sms_delivery import MockSmsSender
 from octop.infra.auth.turnstile import ensure_turnstile
 from octop.infra.credits.billing import (
+    assert_credit_precheck,
     calculate_usage_micro_cny,
     format_cny,
+    lookup_pricing,
     manual_adjust,
     settle_usage,
     wallet_summary,
@@ -21,16 +23,20 @@ from octop.infra.credits.guards import (
     acquire_stream,
     assert_runtime_capability,
     assert_server_tools,
+    event_registration_denylist,
     max_concurrent_streams,
     release_stream,
     reset_streams,
+    visible_event_tools,
 )
 from octop.infra.db.migrate import run_migrations
 from octop.infra.db.pool import SqlitePool
+from octop.infra.db.repos._base import now_ts
 from octop.infra.db.repos.usage import UsageRepo
 from octop.infra.db.repos.users import UserRepo
 from octop.infra.db.retention import RetainedResourceError
 from octop.infra.errors import ErrorCode, MossworkError
+from octop.infra.gateway.process.usage_record import record_turn_usage
 from octop.infra.promos.service import PromoService
 
 
@@ -393,15 +399,188 @@ def test_reconciliation_window_does_not_change_conservation(tmp_path: Path) -> N
     assert snapshot["ledger"] == []
 
 
-def test_server_tool_guard_rejects_external_shell(tmp_path: Path) -> None:
+_HOST_DENIED = (
+    "browser_use",
+    "desktop_screenshot",
+    "acp_runner",
+    "read_env_file",
+    "write_env_file",
+    "bash",
+    "shell",
+    "terminal",
+)
+
+
+def test_server_tool_guard_rejects_external_shell_without_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MOSSWORK_AGENT_ISOLATION", raising=False)
     pool, admin = _db(tmp_path)
     guest = UserRepo(pool).create(
         username="guest2", password_hash=None, role="external_event_user", phone="13800138111"
     )
-    with pytest.raises(MossworkError) as denied:
-        assert_server_tools(pool, guest, [{"name": "bash"}])
-    assert denied.value.status == 403
-    assert_server_tools(pool, admin, [{"name": "bash"}])
+    for name in (
+        "execute",
+        "ls",
+        "glob",
+        "grep",
+        "read_file",
+        "write_file",
+        "edit_file",
+        *_HOST_DENIED,
+    ):
+        with pytest.raises(MossworkError) as denied:
+            assert_server_tools(pool, guest, [{"name": name}])
+        assert denied.value.status == 403
+        assert denied.value.details["reason"] == "server_tool_denied"
+    assert_server_tools(pool, guest, [{"name": "ask_user_question"}])
+    assert_server_tools(pool, admin, [{"name": "execute"}])
+    visible = visible_event_tools(
+        pool,
+        guest,
+        [
+            {"type": "function", "function": {"name": "execute"}},
+            {"type": "function", "function": {"name": "ls"}},
+            {"type": "function", "function": {"name": "glob"}},
+            {"type": "function", "function": {"name": "grep"}},
+            {"name": "ask_user_question"},
+            {"name": "desktop_screenshot"},
+        ],
+    )
+    assert [item.get("name") or item["function"]["name"] for item in visible] == [
+        "ask_user_question"
+    ]
+    hidden = event_registration_denylist()
+    assert {"execute", "ls", "glob", "grep", "browser_use", "desktop_screenshot"} <= hidden
+
+
+def test_sandbox_workspace_tools_allowed_but_host_tools_denied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MOSSWORK_AGENT_ISOLATION", "docker")
+    pool, _admin = _db(tmp_path)
+    guest = UserRepo(pool).create(
+        username="guest3", password_hash=None, role="external_event_user", phone="13800138112"
+    )
+    for name in ("execute", "ls", "glob", "grep", "read_file", "write_file", "edit_file"):
+        assert_server_tools(pool, guest, [{"name": name}])
+    for name in _HOST_DENIED:
+        with pytest.raises(MossworkError) as denied:
+            assert_server_tools(pool, guest, [{"name": name}])
+        assert denied.value.status == 403
+        assert denied.value.details["reason"] == "server_tool_denied"
+    visible = visible_event_tools(
+        pool,
+        guest,
+        [
+            {"name": "execute"},
+            {"name": "ls"},
+            {"name": "browser_use"},
+            {"name": "desktop_screenshot"},
+            {"name": "read_env_file"},
+        ],
+    )
+    assert [item["name"] for item in visible] == ["execute", "ls"]
+    hidden = event_registration_denylist()
+    assert "execute" not in hidden
+    assert "ls" not in hidden
+    assert {"browser_use", "desktop_screenshot", "acp_runner", "read_env_file"} <= hidden
+
+
+def _priced_user(tmp_path: Path, model_ref: str) -> tuple[SqlitePool, int]:
+    pool, admin = _db(tmp_path)
+    _campaign(pool, admin, slug="bill", amount_micro_cny=100_000, auto_redeem_on_claim=True)
+    PromoService(pool).issue_batch(1, count=1, batch_no="B", code_prefix="YSS", actor_id=admin)
+    claimed = PromoService(pool).claim(
+        qr_token=_token(pool), phone="13800138019", display_name=None, now=now_ts()
+    )
+    user_id = int(claimed["user_id"])
+    with pool.transaction() as conn:
+        conn.execute(
+            "INSERT INTO agents(agent_id, user_id, name, enabled, created_at, updated_at) "
+            "VALUES ('ag-bill', ?, 'bill', 1, 100, 100)",
+            (user_id,),
+        )
+        conn.execute(
+            "INSERT INTO model_pricing(model_ref, input_micro_cny_per_1m, output_micro_cny_per_1m, "
+            "cache_read_micro_cny_per_1m, cache_write_micro_cny_per_1m, "
+            "effective_from, enabled, created_at, updated_at) "
+            "VALUES (?, 1000000, 1000000, 500000, 500000, 0, 1, 100, 100)",
+            (model_ref,),
+        )
+    return pool, user_id
+
+
+def test_bare_model_name_matches_provider_price_and_debits(tmp_path: Path) -> None:
+    pool, user_id = _priced_user(tmp_path, "deepseek/deepseek-flash")
+    with pool.connect() as conn:
+        assert lookup_pricing(conn, "deepseek-flash", now_ts()) is not None
+        assert lookup_pricing(conn, "deepseek/deepseek-flash", now_ts()) is not None
+        assert lookup_pricing(conn, "other-model", now_ts()) is None
+    assert_credit_precheck(pool, user_id, model_ref="deepseek-flash")
+    with pytest.raises(MossworkError) as missing:
+        assert_credit_precheck(pool, user_id, model_ref="unknown-model")
+    assert missing.value.code is ErrorCode.MODEL_PRICING_MISSING
+    record_turn_usage(
+        UsageRepo(pool),
+        agent_id="ag-bill",
+        user_id=user_id,
+        thread_id="thread-1",
+        usage={
+            "model": "deepseek-flash",
+            "input_tokens": 1000,
+            "uncached_input_tokens": 1000,
+            "output_tokens": 0,
+        },
+    )
+    with pool.connect() as conn:
+        grant = conn.execute(
+            "SELECT remaining_micro_cny FROM credit_grants WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        ledger = conn.execute(
+            "SELECT kind, delta_micro_cny, usage_log_id FROM credit_ledger WHERE user_id = ? AND kind = 'consume'",
+            (user_id,),
+        ).fetchone()
+    assert int(grant["remaining_micro_cny"]) == 99_000
+    assert ledger["kind"] == "consume"
+    assert int(ledger["delta_micro_cny"]) == -1000
+    assert ledger["usage_log_id"] is not None
+
+
+def test_missing_price_is_not_swallowed(tmp_path: Path) -> None:
+    pool, user_id = _priced_user(tmp_path, "deepseek/deepseek-flash")
+    with pytest.raises(MossworkError) as missing:
+        record_turn_usage(
+            UsageRepo(pool),
+            agent_id="ag-bill",
+            user_id=user_id,
+            thread_id="thread-1",
+            usage={"model": "not-priced", "input_tokens": 10, "output_tokens": 1},
+        )
+    assert missing.value.code is ErrorCode.MODEL_PRICING_MISSING
+
+
+def test_pricing_body_rejects_bad_amounts() -> None:
+    from pydantic import ValidationError
+
+    from octop.api.routers.event_credits import PricingBody
+
+    PricingBody(model_ref="demo/m", input_cny_per_1m="1.50", output_cny_per_1m="0")
+    with pytest.raises(ValidationError):
+        PricingBody(model_ref="demo/m", input_cny_per_1m="-1")
+    with pytest.raises(ValidationError):
+        PricingBody(model_ref="demo/m", input_cny_per_1m="nope")
+
+
+def test_list_vouchers_returns_status(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    _campaign(pool, admin, slug="list", auto_redeem_on_claim=False)
+    PromoService(pool).issue_batch(1, count=2, batch_no="B", code_prefix="EVT", actor_id=admin)
+    rows = PromoService(pool).list_vouchers(1)
+    assert len(rows) == 2
+    assert {row["status"] for row in rows} == {"unclaimed"}
+    assert all(row["voucher_code"].startswith("EVT-") for row in rows)
 
 
 def test_sms_sender_is_injected(tmp_path: Path) -> None:

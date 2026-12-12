@@ -15,6 +15,17 @@ from octop.infra.users.resource_policy import (
 )
 
 
+def _request_model_ref(request: Any, configured: object) -> str | None:
+    """Prefer the priced catalog ref, then the bound chat model's id."""
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    model = getattr(request, "model", None)
+    raw = getattr(model, "model_name", None) or getattr(model, "model", None)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
 def configurable_user_id() -> int | None:
     try:
         configurable = dict(get_config().get("configurable") or {})
@@ -58,11 +69,10 @@ class TokenQuotaMiddleware(AgentMiddleware[Any, Any]):
         db = getattr(self._policies, "_db", None)
         if user_id is not None and db is not None:
             assert_token_quota_available(self._policies, self._usage, user_id)
-            model_ref = configurable.get("model")
             held = begin_billed_stream(
                 db,
                 user_id,
-                str(model_ref) if model_ref else None,
+                _request_model_ref(request, configurable.get("model")),
             )
         try:
             return await handler(request)

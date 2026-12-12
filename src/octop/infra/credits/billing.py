@@ -64,7 +64,11 @@ def min_balance_micro() -> int:
 
 
 def adjust_allows_partial() -> bool:
-    return os.environ.get("MOSSWORK_CREDIT_ADJUST_ALLOW_PARTIAL", "").strip() in {"1", "true", "yes"}
+    return os.environ.get("MOSSWORK_CREDIT_ADJUST_ALLOW_PARTIAL", "").strip() in {
+        "1",
+        "true",
+        "yes",
+    }
 
 
 def cny_to_micro(value: Decimal | str | int | float) -> int:
@@ -111,8 +115,8 @@ def credit_billing_enabled(conn: Any, user_id: int) -> bool:
     return str(row["value"]).strip() == "1"
 
 
-def lookup_pricing(conn: Any, model_ref: str, now: int) -> ModelPricingRow | None:
-    row = conn.execute(
+def _pricing_row(conn: Any, model_ref: str, now: int) -> Any:
+    return conn.execute(
         """
         SELECT * FROM model_pricing
         WHERE model_ref = ? AND enabled = 1 AND effective_from <= ?
@@ -120,6 +124,41 @@ def lookup_pricing(conn: Any, model_ref: str, now: int) -> ModelPricingRow | Non
         LIMIT 1
         """,
         (model_ref, now),
+    ).fetchone()
+
+
+def _like_literal(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def lookup_pricing(conn: Any, model_ref: str, now: int) -> ModelPricingRow | None:
+    """Match ``provider/model`` first, then the bare model id.
+
+    Usage rows often store ``deepseek-flash`` while the price table stores
+    ``deepseek/deepseek-flash``. Either form must find the same price.
+    """
+    ref = model_ref.strip()
+    if not ref:
+        return None
+    exact = _pricing_row(conn, ref, now)
+    if exact is not None:
+        return ModelPricingRow.from_row(exact)
+    bare = ref.rsplit("/", 1)[-1]
+    if bare and bare != ref:
+        exact_bare = _pricing_row(conn, bare, now)
+        if exact_bare is not None:
+            return ModelPricingRow.from_row(exact_bare)
+    needle = bare or ref
+    pattern = f"%/{_like_literal(needle)}"
+    row = conn.execute(
+        """
+        SELECT * FROM model_pricing
+        WHERE enabled = 1 AND effective_from <= ?
+          AND model_ref LIKE ? ESCAPE '\\'
+        ORDER BY length(model_ref) ASC, effective_from DESC, id DESC
+        LIMIT 1
+        """,
+        (now, pattern),
     ).fetchone()
     return ModelPricingRow.from_row(row) if row is not None else None
 
@@ -208,7 +247,10 @@ def assert_credit_precheck(
             raise MossworkError(
                 ErrorCode.CREDIT_EXHAUSTED,
                 "token credit exhausted",
-                details={"available_micro_cny": available, "minimum_micro_cny": min_balance_micro()},
+                details={
+                    "available_micro_cny": available,
+                    "minimum_micro_cny": min_balance_micro(),
+                },
             )
         if model_ref:
             pricing = lookup_pricing(conn, model_ref, ts)
@@ -537,7 +579,10 @@ def manual_adjust(
                 ),
             ),
         )
-        return {"applied_micro_cny": applied, "available_micro_cny": _active_remaining(conn, user_id)}
+        return {
+            "applied_micro_cny": applied,
+            "available_micro_cny": _active_remaining(conn, user_id),
+        }
 
 
 def wallet_summary(db: DatabasePool, user_id: int, now: int | None = None) -> dict[str, Any]:
@@ -693,9 +738,9 @@ def ledger_page(
     offset = (page - 1) * page_size
     with db.connect() as conn:
         total = int(
-            conn.execute(f"SELECT COUNT(*) AS n FROM credit_ledger WHERE {where}", params).fetchone()[
-                "n"
-            ]
+            conn.execute(
+                f"SELECT COUNT(*) AS n FROM credit_ledger WHERE {where}", params
+            ).fetchone()["n"]
         )
         rows = conn.execute(
             f"""

@@ -15,6 +15,7 @@ def test_token_quota_middleware_rejects_exhausted_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     policies = Mock()
+    policies._db = None
     policies.get.return_value = SimpleNamespace(enabled=True, value="10")
     usage = Mock()
     usage.total_tokens_for_user.return_value = 10
@@ -37,6 +38,7 @@ def test_token_quota_middleware_allows_unlimited_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     policies = Mock()
+    policies._db = None
     policies.get.return_value = None
     usage = Mock()
     monkeypatch.setattr(
@@ -55,6 +57,7 @@ async def test_token_quota_middleware_async_hook_rejects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     policies = Mock()
+    policies._db = None
     policies.get.return_value = SimpleNamespace(enabled=True, value="1")
     usage = Mock()
     usage.total_tokens_for_user.return_value = 1

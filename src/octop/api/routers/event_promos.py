@@ -90,7 +90,7 @@ class CampaignPatch(BaseModel):
 class BatchBody(BaseModel):
     count: int = Field(ge=1, le=5000)
     batch_no: str = Field(min_length=1, max_length=64)
-    code_prefix: str = "YSS"
+    code_prefix: str = ""
 
 
 class RevokeBody(BaseModel):
@@ -199,6 +199,31 @@ async def issue_batch(
         batch_no=body.batch_no,
         code_prefix=body.code_prefix,
         actor_id=user.id,
+    )
+
+
+@admin_router.get("/campaigns/{campaign_id}/vouchers", summary="List vouchers in a campaign")
+async def list_vouchers(
+    campaign_id: int,
+    _user: User = Depends(require_admin()),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return {"items": _promo(server).list_vouchers(campaign_id)}
+
+
+@admin_router.get(
+    "/campaigns/{campaign_id}/reconciliation",
+    summary="Campaign reconciliation snapshot",
+)
+async def campaign_reconciliation(
+    campaign_id: int,
+    start: int | None = None,
+    end: int | None = None,
+    _user: User = Depends(require_admin()),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return reconciliation_overview(
+        server.services.db, campaign_id=campaign_id, start=start, end=end
     )
 
 
