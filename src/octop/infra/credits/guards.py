@@ -47,6 +47,9 @@ _DENIED_PREFIXES = (
     "/api/filesystem",
     "/api/voice",
     "/api/plugins",
+    "/api/cron",
+    "/api/connectors",
+    "/api/workspace",
 )
 
 _slot_lock = threading.Lock()
@@ -73,12 +76,16 @@ def is_external_event_user(conn: Any, user_id: int) -> bool:
     return user_role(conn, user_id) == EXTERNAL_EVENT_ROLE
 
 
-def external_event_http_denied(role: str, path: str) -> bool:
+def external_event_http_denied(role: str, path: str, method: str = "GET") -> bool:
     if role != EXTERNAL_EVENT_ROLE:
         return False
-    if any(path.startswith(prefix) for prefix in _DENIED_PREFIXES):
+    if "/terminal" in path:
         return True
-    return "/terminal" in path
+    if path.rstrip("/") == "/api/agents":
+        return method.upper() not in {"GET", "HEAD"}
+    if path.startswith("/api/agents/"):
+        return "/chat" not in path and "/threads" not in path
+    return any(path.startswith(prefix) for prefix in _DENIED_PREFIXES)
 
 
 def _tool_names(tools: Any) -> list[str]:

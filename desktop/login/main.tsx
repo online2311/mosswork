@@ -27,6 +27,8 @@ export function EmployeeLogin() {
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState<unknown>('');
   const [method,setMethod]=useState<'company'|'cloud'>('company');
+  const [companyPhone,setCompanyPhone]=useState(new URLSearchParams(location.search).has('handoff_token'));
+  const handoffOnce=useRef('');
   const [bootstrap,setBootstrap]=useState({available:false,configured:false});
   const [phone,setPhone]=useState('');
   const [code,setCode]=useState('');
@@ -79,6 +81,17 @@ export function EmployeeLogin() {
   },[address,loaded,method]);
 
   useEffect(()=>{
+    const token=new URLSearchParams(location.search).get('handoff_token');
+    if(!loaded || !token || !address.trim() || handoffOnce.current===token) return;
+    handoffOnce.current=token;
+    setMethod('company');
+    setCompanyPhone(true);
+    void call('ConsumeCompanyHandoff', address.trim(), token).then((payload:{phone?:string})=>{
+      if(payload?.phone) setPhone(payload.phone);
+    }).catch((err:unknown)=>setError(err));
+  },[address,loaded]);
+
+  useEffect(()=>{
     if(remaining<=0)return;
     const timer=setTimeout(()=>setRemaining(value=>Math.max(0,value-1)),1000);
     return ()=>clearTimeout(timer);
@@ -120,6 +133,12 @@ export function EmployeeLogin() {
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if(busy)return;
+    if(method==='company' && companyPhone) {
+      setBusy(true);setError('');
+      try { await call('LoginCompanyPhone', address.trim(), phone.trim(), code.trim(), remember); }
+      catch(err){setError(err);setBusy(false);}
+      return;
+    }
     if(method==='cloud') {
       setBusy(true);setError('');setStatus(text('正在登录并准备本机环境…','Signing in and preparing this device…'));
       try {
@@ -160,7 +179,20 @@ export function EmployeeLogin() {
       <button type="button" className="server-toggle" data-action="send-code" disabled={busy || remaining>0 || !phone.trim()} onClick={()=>void sendCode()}>{remaining>0?text(`${remaining} 秒后可重新发送`,`Resend in ${remaining}s`):text('发送验证码','Send code')}</button>
       <label htmlFor="code">{text('验证码','Verification code')}</label><input id="code" inputMode="numeric" autoComplete="one-time-code" required pattern="[0-9]{4,8}" maxLength={8} value={code} onChange={e=>setCode(e.target.value)} disabled={busy}/>
     </>: <>
-    {!canonical && <>
+    <button type="button" className="server-toggle" disabled={busy} onClick={()=>setCompanyPhone(value=>!value)}>{companyPhone?text('改用账号密码','Use password'):text('手机号验证码登录','Phone code')}</button>
+    {companyPhone ? <>
+      <label htmlFor="company-phone">{text('手机号','Phone number')}</label>
+      <input id="company-phone" type="tel" value={phone} onChange={e=>setPhone(e.target.value)} disabled={busy}/>
+      <button type="button" className="server-toggle" disabled={busy || remaining>0 || !phone.trim()} onClick={()=>{
+        void (async()=>{
+          setBusy(true);setError('');
+          try { await call('SendCompanyPhoneCode', address.trim(), phone.trim(), ''); setRemaining(60); }
+          catch(err){setError(err);} finally {setBusy(false);}
+        })();
+      }}>{remaining>0?text(`${remaining} 秒后可重新发送`,`Resend in ${remaining}s`):text('发送验证码','Send code')}</button>
+      <label htmlFor="company-code">{text('验证码','Verification code')}</label>
+      <input id="company-code" inputMode="numeric" value={code} onChange={e=>setCode(e.target.value)} disabled={busy}/>
+    </> : !canonical && <>
     <label htmlFor="username">{text('账号','Account')}</label><input id="username" autoComplete="username" placeholder={text('用户名或邮箱','Username or email')} required maxLength={320} value={username} onChange={e=>setUsername(e.target.value)} disabled={busy}/>
     <label htmlFor="password">{text('密码','Password')}</label><input id="password" type="password" autoComplete="current-password" placeholder={text('请输入密码','Password')} required maxLength={4096} value={password} onChange={e=>setPassword(e.target.value)} disabled={busy}/>
     {configAddress && <div className="captcha"><CaptchaField key={configAddress} ref={captchaRef} config={captcha} resetKey={reset} slideHint={text('向右滑动完成验证','Slide right to verify')} slideVerifiedLabel={text('验证通过','Verified')} unsupportedLabel={text('不支持的验证方式，请联系管理员','Unsupported verification; contact your administrator')} onReadyChange={setReady}/></div>}

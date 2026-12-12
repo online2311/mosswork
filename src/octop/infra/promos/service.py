@@ -128,6 +128,11 @@ class PromoService:
             _audit(conn, ts, str(actor_id), "promo.campaign.update", str(campaign_id), body)
         return self.campaign_detail(campaign_id)
 
+    def list_campaigns(self) -> list[dict[str, Any]]:
+        with self._db.connect() as conn:
+            rows = conn.execute("SELECT id FROM promo_campaigns ORDER BY id DESC").fetchall()
+        return [self.campaign_detail(int(row["id"])) for row in rows]
+
     def campaign_detail(self, campaign_id: int) -> dict[str, Any]:
         with self._db.connect() as conn:
             row = conn.execute("SELECT * FROM promo_campaigns WHERE id = ?", (campaign_id,)).fetchone()

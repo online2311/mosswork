@@ -29,6 +29,12 @@ def build_reconciliation_xlsx(
         if campaign_id is not None:
             grants_where = "campaign_id = ?"
             grant_params.append(campaign_id)
+        history_where = grants_where
+        history_params = list(grant_params)
+        history = conn.execute(
+            f"SELECT delta_micro_cny FROM credit_ledger WHERE {history_where}",
+            history_params,
+        ).fetchall()
         ledger = conn.execute(
             f"SELECT * FROM credit_ledger WHERE {ledger_where} ORDER BY created_at, id",
             params,
@@ -59,10 +65,11 @@ def build_reconciliation_xlsx(
             """,
             grant_params,
         ).fetchall()
-    delta = sum(int(row["delta_micro_cny"]) for row in ledger)
+    delta = sum(int(row["delta_micro_cny"]) for row in history)
+    window_delta = sum(int(row["delta_micro_cny"]) for row in ledger)
     remaining = sum(int(row["remaining_micro_cny"]) for row in grants if row["expired_at"] is None)
-    # Full-history conservation uses every ledger row for the campaign, not a
-    # sliced window. A time window can exclude the opening redeem entry.
+    # Conservation uses the full campaign history. start/end only filter the
+    # model and raw-ledger sheets.
     book = Workbook()
     overview = book.active
     overview.title = "overview"
@@ -71,6 +78,7 @@ def build_reconciliation_xlsx(
     overview.append(["campaign_slug", "" if campaign is None else campaign["slug"]])
     overview.append(["ledger_delta_micro_cny", delta])
     overview.append(["active_remaining_micro_cny", remaining])
+    overview.append(["window_delta_micro_cny", window_delta])
     overview.append(["conservation_error_micro_cny", delta - remaining])
     overview.append(["issued_cny", format_cny(sum(int(row["initial_micro_cny"]) for row in grants))])
     overview.append(["remaining_cny", format_cny(remaining)])

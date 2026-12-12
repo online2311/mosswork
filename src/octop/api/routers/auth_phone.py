@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import threading
+import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -17,6 +20,32 @@ from octop.infra.identity.phone_auth import normalize_phone
 from octop.infra.promos.service import PromoService
 
 router = APIRouter()
+_login_hits: dict[str, list[float]] = {}
+_login_lock = threading.Lock()
+
+
+def reset_phone_login_limits() -> None:
+    with _login_lock:
+        _login_hits.clear()
+
+
+def enforce_phone_login_limit(ip: str, phone: str) -> None:
+    """Bound passwordless login attempts by client address and phone number."""
+    try:
+        limit = int(os.environ.get("MOSSWORK_PHONE_LOGIN_LIMIT", "10"))
+        window = int(os.environ.get("MOSSWORK_PHONE_LOGIN_WINDOW", "600"))
+    except ValueError:
+        limit, window = 10, 600
+    if limit <= 0:
+        return
+    now = time.time()
+    with _login_lock:
+        for key in (f"ip:{ip or 'unknown'}", f"phone:{phone}"):
+            recent = [stamp for stamp in _login_hits.get(key, []) if now - stamp < window]
+            if len(recent) >= limit:
+                raise MossworkError(ErrorCode.SMS_RATE_LIMITED, "too many login attempts", status=429)
+            recent.append(now)
+            _login_hits[key] = recent
 
 
 class SendCodeBody(BaseModel):
@@ -67,10 +96,13 @@ async def send_code(
 @router.post("/phone/login", summary="Sign in with a phone verification code")
 async def phone_login(
     body: PhoneLoginBody,
+    request: Request,
     response: Response,
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     _no_referrer(response)
+    phone = normalize_phone(body.phone) or ""
+    enforce_phone_login_limit(_client_ip(request), phone)
     service = PhoneSmsService.from_services(server.services)
     phone = service.verify(body.phone, "login", body.code)
     row = server.services.user_repo.get_by_phone(phone)

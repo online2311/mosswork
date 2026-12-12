@@ -16,7 +16,7 @@ from octop.api.routers.auth import _client_ip
 from octop.api.routers.auth_phone import _promo
 from octop.infra.agents.experts.default_agent import try_bootstrap_default_agent
 from octop.infra.auth.phone_sms import PhoneSmsService
-from octop.infra.auth.turnstile import ensure_turnstile, public_turnstile
+from octop.infra.auth.turnstile import public_turnstile
 from octop.infra.credits.billing import cny_to_micro
 from octop.infra.credits.reconcile import build_reconciliation_xlsx
 from octop.infra.errors import ErrorCode, MossworkError
@@ -127,7 +127,8 @@ async def claim_voucher(
 ) -> dict[str, Any]:
     _no_referrer(response)
     _burst(_client_ip(request))
-    await ensure_turnstile(body.captcha_token, _client_ip(request))
+    # Turnstile is single-use. send-code already consumed it; claim only checks the SMS code.
+    del body.captcha_token
     sms = PhoneSmsService.from_services(server.services)
     phone = sms.verify(body.phone, "event_claim", body.code)
     result = _promo(server).claim(
@@ -139,6 +140,14 @@ async def claim_voucher(
     if result.get("is_new_user"):
         await try_bootstrap_default_agent(server, user_id=user_id, locale="zh")
     return result
+
+
+@admin_router.get("/campaigns", summary="List campaigns")
+async def list_campaigns(
+    _user: User = Depends(require_admin()),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return {"items": _promo(server).list_campaigns()}
 
 
 @admin_router.post("/campaigns", summary="Create an external event campaign")

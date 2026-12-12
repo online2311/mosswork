@@ -26,7 +26,7 @@ from octop.infra.company_runtime import CHECKPOINT_FORMAT, PROTOCOL_VERSION
 from octop.infra.company_runtime.compatibility import validated_snapshot
 from octop.infra.company_runtime.model_context import model_token_limits
 from octop.infra.credits.billing import settle_usage
-from octop.infra.credits.guards import begin_billed_stream, release_stream
+from octop.infra.credits.guards import assert_server_tools, begin_billed_stream, release_stream
 from octop.infra.db.repos.company_runtime import CompanyRuntimeRepo, RuntimeConflict, encode
 from octop.infra.db.repos.execution import ExecutionConflict
 from octop.infra.db.repos.thread_messages import ThreadMessageInput
@@ -657,6 +657,7 @@ class CompanyRuntimeService:
                     else "max_tokens": output
                 }
             )
+        await offload(assert_server_tools, self.services.db, self.owner, body.get("tools"))
         held_stream = await offload(begin_billed_stream, self.services.db, self.owner, ref)
         try:
             next_check = 0.0

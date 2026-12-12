@@ -551,6 +551,7 @@ export function StandaloneLoginPage() {
             <Tabs
               className={styles.tabs}
               centered
+              defaultActiveKey={searchParams.get("handoff_token") ? "phone" : "login"}
               items={[
                 { key: "login", label: t("login.title"), children: loginForm },
                 { key: "phone", label: t("login.phoneTab"), children: <PhoneLoginTab /> },
@@ -562,7 +563,7 @@ export function StandaloneLoginPage() {
             className={styles.tabs}
             centered
             tabBarStyle={{ marginBottom: 24 }}
-            defaultActiveKey="login"
+            defaultActiveKey={searchParams.get("handoff_token") ? "phone" : "login"}
             items={[
               { key: "login", label: t("login.title"), children: loginForm },
               { key: "phone", label: t("login.phoneTab"), children: <PhoneLoginTab /> },

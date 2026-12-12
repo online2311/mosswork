@@ -20,6 +20,7 @@ from octop.infra.credits.billing import (
 from octop.infra.credits.guards import (
     acquire_stream,
     assert_runtime_capability,
+    assert_server_tools,
     max_concurrent_streams,
     release_stream,
     reset_streams,
@@ -92,7 +93,9 @@ def test_schema_defaults_and_user_delete_is_restricted(tmp_path: Path) -> None:
         int(detail["id"]), count=1, batch_no="B", code_prefix="YSS", actor_id=admin
     )
     service = PromoService(pool)
-    claimed = service.claim(qr_token=_token(pool), phone="13800138000", display_name="张三", now=1_700_000_000)
+    claimed = service.claim(
+        qr_token=_token(pool), phone="13800138000", display_name="张三", now=1_700_000_000
+    )
     assert claimed["auto_redeemed"] is True
     assert claimed["status"] == "redeemed"
     assert format_cny(1_000_000_000) == "1000.00"
@@ -103,23 +106,32 @@ def test_schema_defaults_and_user_delete_is_restricted(tmp_path: Path) -> None:
 
 def _token(pool: SqlitePool) -> str:
     with pool.connect() as conn:
-        return str(conn.execute("SELECT qr_token FROM promo_vouchers ORDER BY id DESC LIMIT 1").fetchone()[0])
+        return str(
+            conn.execute("SELECT qr_token FROM promo_vouchers ORDER BY id DESC LIMIT 1").fetchone()[
+                0
+            ]
+        )
 
 
 def test_calculate_rounds_up_and_fefo_negative_adjust(tmp_path: Path) -> None:
     pricing = _pricing()
-    assert calculate_usage_micro_cny(
-        uncached_input_tokens=1,
-        cache_read_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=0,
-        pricing=pricing,  # type: ignore[arg-type]
-    ) == 1
+    assert (
+        calculate_usage_micro_cny(
+            uncached_input_tokens=1,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            output_tokens=0,
+            pricing=pricing,  # type: ignore[arg-type]
+        )
+        == 1
+    )
     pool, admin = _db(tmp_path)
     _campaign(pool, admin, slug="fefo", amount_micro_cny=100_000, auto_redeem_on_claim=False)
     service = PromoService(pool)
     service.issue_batch(1, count=1, batch_no="B", code_prefix="YSS", actor_id=admin)
-    claimed = service.claim(qr_token=_token(pool), phone="13800138001", display_name=None, now=1_700_000_000)
+    claimed = service.claim(
+        qr_token=_token(pool), phone="13800138001", display_name=None, now=1_700_000_000
+    )
     user_id = int(claimed["user_id"])
     code = str(claimed["voucher_code"])
     service.redeem(user_id=user_id, voucher_code=code, phone="13800138001", now=1_700_000_000)
@@ -167,8 +179,12 @@ def test_owner_mismatch_claim_limit_recovery_and_handoff(tmp_path: Path) -> None
     service = PromoService(pool, base_url="https://ai.example.com")
     service.issue_batch(1, count=2, batch_no="B", code_prefix="YSS", actor_id=admin)
     with pool.connect() as conn:
-        rows = conn.execute("SELECT qr_token, voucher_code FROM promo_vouchers ORDER BY id").fetchall()
-    first = service.claim(qr_token=str(rows[0]["qr_token"]), phone="13800138002", display_name=None, now=10)
+        rows = conn.execute(
+            "SELECT qr_token, voucher_code FROM promo_vouchers ORDER BY id"
+        ).fetchall()
+    first = service.claim(
+        qr_token=str(rows[0]["qr_token"]), phone="13800138002", display_name=None, now=10
+    )
     with pytest.raises(MossworkError) as mismatch:
         service.redeem(
             user_id=admin,
@@ -177,13 +193,19 @@ def test_owner_mismatch_claim_limit_recovery_and_handoff(tmp_path: Path) -> None
             now=10,
         )
     assert mismatch.value.code is ErrorCode.VOUCHER_OWNER_MISMATCH
-    again = service.claim(qr_token=str(rows[0]["qr_token"]), phone="13800138002", display_name=None, now=11)
+    again = service.claim(
+        qr_token=str(rows[0]["qr_token"]), phone="13800138002", display_name=None, now=11
+    )
     assert again["voucher_code"] == first["voucher_code"]
     with pytest.raises(MossworkError) as other:
-        service.claim(qr_token=str(rows[0]["qr_token"]), phone="13800138003", display_name=None, now=12)
+        service.claim(
+            qr_token=str(rows[0]["qr_token"]), phone="13800138003", display_name=None, now=12
+        )
     assert other.value.code is ErrorCode.VOUCHER_ALREADY_CLAIMED
     with pytest.raises(MossworkError) as limited:
-        service.claim(qr_token=str(rows[1]["qr_token"]), phone="13800138002", display_name=None, now=13)
+        service.claim(
+            qr_token=str(rows[1]["qr_token"]), phone="13800138002", display_name=None, now=13
+        )
     assert limited.value.code is ErrorCode.CAMPAIGN_CLAIM_LIMIT_REACHED
     handoff = str(again["web_login_url"]).split("handoff_token=", 1)[1]
     consumed = service.consume_handoff(handoff, now=11)
@@ -325,10 +347,62 @@ async def test_turnstile_mock_and_missing_keys(monkeypatch: pytest.MonkeyPatch) 
     assert missing.value.status == 503
 
 
+def test_wrong_codes_lock_after_five_attempts(tmp_path: Path) -> None:
+    pool, _admin = _db(tmp_path)
+    sender = MockSmsSender()
+    service = PhoneSmsService(pool, secret="test-secret", sender=sender)
+    service.send_code("13800138008", "login", client_ip="10.1.1.1", code_factory=lambda: "111111")
+    for _ in range(4):
+        with pytest.raises(MossworkError) as bad:
+            service.verify("13800138008", "login", "000000")
+        assert bad.value.code is ErrorCode.PHONE_AUTH_FAILED
+    with pool.connect() as conn:
+        attempts = conn.execute(
+            "SELECT attempts FROM phone_sms_codes WHERE phone = ?", ("13800138008",)
+        ).fetchone()
+    assert int(attempts["attempts"]) == 4
+    with pytest.raises(MossworkError) as locked:
+        service.verify("13800138008", "login", "000000")
+    assert locked.value.code is ErrorCode.SMS_RATE_LIMITED
+
+
+def test_reconciliation_window_does_not_change_conservation(tmp_path: Path) -> None:
+    import io
+
+    from openpyxl import load_workbook
+
+    from octop.infra.credits.reconcile import build_reconciliation_xlsx
+
+    pool, admin = _db(tmp_path)
+    _campaign(pool, admin, slug="recon", amount_micro_cny=100_000, auto_redeem_on_claim=True)
+    PromoService(pool).issue_batch(1, count=1, batch_no="B", code_prefix="YSS", actor_id=admin)
+    PromoService(pool).claim(qr_token=_token(pool), phone="13800138018", display_name=None, now=100)
+    book = load_workbook(
+        io.BytesIO(build_reconciliation_xlsx(pool, campaign_id=1, start=10**12, end=10**12))
+    )
+    rows = {row[0].value: row[1].value for row in book["overview"].iter_rows(min_row=2)}
+    assert rows["conservation_error_micro_cny"] == 0
+    assert rows["window_delta_micro_cny"] == 0
+    assert rows["ledger_delta_micro_cny"] == 100_000
+
+
+def test_server_tool_guard_rejects_external_shell(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    guest = UserRepo(pool).create(
+        username="guest2", password_hash=None, role="external_event_user", phone="13800138111"
+    )
+    with pytest.raises(MossworkError) as denied:
+        assert_server_tools(pool, guest, [{"name": "bash"}])
+    assert denied.value.status == 403
+    assert_server_tools(pool, admin, [{"name": "bash"}])
+
+
 def test_sms_sender_is_injected(tmp_path: Path) -> None:
     pool, _admin = _db(tmp_path)
     sender = MockSmsSender()
     service = PhoneSmsService(pool, secret="test-secret", sender=sender)
-    service.send_code("13800138000", "event_claim", client_ip="10.0.0.1", code_factory=lambda: "482910")
+    service.send_code(
+        "13800138000", "event_claim", client_ip="10.0.0.1", code_factory=lambda: "482910"
+    )
     assert sender.sent == [("13800138000", "482910")]
     assert service.verify("13800138000", "event_claim", "482910") == "13800138000"

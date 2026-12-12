@@ -136,6 +136,23 @@ def _active_remaining(conn: Any, user_id: int) -> int:
     return int(row["total"])
 
 
+def expire_all_due(db: DatabasePool, now: int | None = None) -> int:
+    """Zero every grant past its expiry and write expire ledger rows."""
+    ts = now if now is not None else now_ts()
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT user_id FROM credit_grants
+            WHERE expired_at IS NULL AND expires_at <= ? AND remaining_micro_cny > 0
+            """,
+            (ts,),
+        ).fetchall()
+    for row in rows:
+        with db.transaction() as conn:
+            expire_due_grants(conn, int(row["user_id"]), ts)
+    return len(rows)
+
+
 def expire_due_grants(conn: Any, user_id: int, now: int) -> None:
     rows = conn.execute(
         """

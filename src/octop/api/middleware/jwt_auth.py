@@ -69,7 +69,7 @@ def install(app: Any, server: Any) -> None:
             return JSONResponse(status_code=exc.status, content=exc.to_envelope())
 
         user = request.state.mosswork_user
-        if external_event_http_denied(getattr(user, "role", ""), path):
+        if external_event_http_denied(getattr(user, "role", ""), path, request.method):
             denied = MossworkError(
                 ErrorCode.FORBIDDEN,
                 "server tool denied",

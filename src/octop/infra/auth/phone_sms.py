@@ -95,6 +95,7 @@ class PhoneSmsService:
             raise MossworkError(ErrorCode.PHONE_AUTH_FAILED, "invalid phone code", status=400)
         ts = now if now is not None else now_ts()
         digest = hash_code(code, self._secret)
+        outcome = "ok"
         with self._db.transaction() as conn:
             row = conn.execute(
                 "SELECT code_hash, expires_at, attempts FROM phone_sms_codes WHERE phone = ? AND purpose = ?",
@@ -105,23 +106,36 @@ class PhoneSmsService:
                     "DELETE FROM phone_sms_codes WHERE phone = ? AND purpose = ?",
                     (phone, purpose),
                 )
-                raise MossworkError(ErrorCode.PHONE_AUTH_FAILED, "invalid phone code", status=400)
-            if int(row["attempts"]) >= _MAX_ATTEMPTS:
+                outcome = "missing"
+            elif int(row["attempts"]) >= _MAX_ATTEMPTS:
                 conn.execute(
                     "DELETE FROM phone_sms_codes WHERE phone = ? AND purpose = ?",
                     (phone, purpose),
                 )
-                raise MossworkError(ErrorCode.SMS_RATE_LIMITED, "too many attempts", status=429)
-            if not hmac.compare_digest(digest, str(row["code_hash"])):
+                outcome = "locked"
+            elif not hmac.compare_digest(digest, str(row["code_hash"])):
+                attempts = int(row["attempts"]) + 1
+                if attempts >= _MAX_ATTEMPTS:
+                    conn.execute(
+                        "DELETE FROM phone_sms_codes WHERE phone = ? AND purpose = ?",
+                        (phone, purpose),
+                    )
+                    outcome = "locked"
+                else:
+                    conn.execute(
+                        "UPDATE phone_sms_codes SET attempts = ? WHERE phone = ? AND purpose = ?",
+                        (attempts, phone, purpose),
+                    )
+                    outcome = "bad"
+            else:
                 conn.execute(
-                    "UPDATE phone_sms_codes SET attempts = attempts + 1 WHERE phone = ? AND purpose = ?",
+                    "DELETE FROM phone_sms_codes WHERE phone = ? AND purpose = ?",
                     (phone, purpose),
                 )
-                raise MossworkError(ErrorCode.PHONE_AUTH_FAILED, "invalid phone code", status=400)
-            conn.execute(
-                "DELETE FROM phone_sms_codes WHERE phone = ? AND purpose = ?",
-                (phone, purpose),
-            )
+        if outcome == "locked":
+            raise MossworkError(ErrorCode.SMS_RATE_LIMITED, "too many attempts", status=429)
+        if outcome != "ok":
+            raise MossworkError(ErrorCode.PHONE_AUTH_FAILED, "invalid phone code", status=400)
         return phone
 
     def _reserve(

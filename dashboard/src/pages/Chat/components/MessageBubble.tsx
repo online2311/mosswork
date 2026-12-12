@@ -1,5 +1,5 @@
 import { memo, useMemo, useState, useCallback, useRef, useEffect } from "react";
-import { Image, Tooltip } from "antd";
+import { Image, Modal, Tooltip } from "antd";
 import { message as antMessage } from "@/utils/antdMessage";
 
 import Markdown from "../../../components/Markdown/LazyMarkdown";
@@ -43,6 +43,7 @@ import { useVoiceOutputContext } from "../../../context/VoiceOutputContext";
 import { prepareSpeechText } from "../../../utils/plainTextForSpeech";
 import {
   chatStreamErrorAction,
+  classifyChatStreamError,
   formatChatStreamError,
 } from "../../../utils/chatStreamError";
 import { MessageFileCard } from "./MessageFileCard";
@@ -614,6 +615,18 @@ function MessageBubble({
     el.style.height = "auto";
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 120), 360)}px`;
   }, [isEditing, editText]);
+  useEffect(() => {
+    if (message.status !== "error") return;
+    const source = message.errorInfo?.message?.trim() || message.content;
+    const key = classifyChatStreamError(source);
+    if (key !== "stream_errors.credit_exhausted" && key !== "stream_errors.tool_forbidden") return;
+    const flag = `mosswork:notice:${key}:${message.id ?? source}`;
+    if (sessionStorage.getItem(flag)) return;
+    sessionStorage.setItem(flag, "1");
+    Modal.warning({
+      title: key === "stream_errors.credit_exhausted" ? t("stream_errors.credit_exhausted") : t("stream_errors.tool_forbidden"),
+    });
+  }, [message.content, message.errorInfo, message.id, message.status, t]);
   const usageParts = useMemo(
     () =>
       formatTokenUsage(message.usage, {

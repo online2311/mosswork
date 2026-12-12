@@ -4221,6 +4221,7 @@ class AgentManager:
         from octop.infra.agents.middleware.mosswork_ui_offload import MossworkUiOffloadMiddleware
         from octop.infra.agents.middleware.reasoning import ReasoningRequestMiddleware
         from octop.infra.agents.middleware.thread_artifacts import ThreadArtifactsMiddleware
+        from octop.infra.agents.middleware.external_event_tools import ExternalEventToolMiddleware
         from octop.infra.agents.middleware.token_quota import TokenQuotaMiddleware
         from octop.infra.agents.middleware.workspace_image import (
             WorkspaceImageMaterializeMiddleware,
@@ -4250,6 +4251,7 @@ class AgentManager:
                 policy_repo=self._repos.user_policy_repo,
                 usage_repo=self._repos.usage_repo,
             ),
+            ExternalEventToolMiddleware(self._repos.db),
             ExecutionBudgetMiddleware(),
             ReasoningRequestMiddleware(),
             device_policy,

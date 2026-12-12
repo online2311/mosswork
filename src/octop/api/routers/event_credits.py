@@ -23,6 +23,7 @@ from octop.infra.db.repos._base import now_ts
 from octop.infra.errors import ErrorCode, MossworkError
 from octop.infra.promos.service import PromoService
 from octop.infra.users.identity import User
+from octop.infra.users.model_access import ModelAccess
 
 router = APIRouter()
 admin_router = APIRouter()
@@ -68,7 +69,9 @@ def _services_promo(server: Any) -> PromoService:
 
 
 @router.get("/summary", summary="Credit wallet summary")
-async def summary(user: User = Depends(current_user), server: Any = Depends(get_server)) -> dict[str, Any]:
+async def summary(
+    user: User = Depends(current_user), server: Any = Depends(get_server)
+) -> dict[str, Any]:
     return wallet_summary(server.services.db, user.id)
 
 
@@ -107,7 +110,17 @@ async def get_pricing(
     _user: User = Depends(require_admin()),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    return {"items": list_pricing(server.services.db)}
+    items = list_pricing(server.services.db)
+    priced = {
+        item["model_ref"]
+        for item in items
+        if item["enabled"] and not str(item["model_ref"]).startswith("plugin:")
+    }
+    catalog = [
+        {**model, "priced": str(model.get("ref") or "") in priced}
+        for model in ModelAccess(server.services).catalog()
+    ]
+    return {"items": items, "catalog": catalog}
 
 
 @admin_router.put("/pricing", summary="Upsert a model RMB price")
@@ -135,7 +148,9 @@ async def get_sms(
     _user: User = Depends(require_admin()),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    return public_sms_config(load_sms_config(server.services.settings_repo, server.services.secret_repo))
+    return public_sms_config(
+        load_sms_config(server.services.settings_repo, server.services.secret_repo)
+    )
 
 
 @admin_router.put("/sms-config", summary="Store SMS delivery settings")

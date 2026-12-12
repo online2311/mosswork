@@ -25,6 +25,8 @@ docker compose --env-file docker/event.env -f docker/docker-compose.event.yml up
 
 应用通过 `MOSSWORK_DATABASE_URL=postgresql://…@postgres:5432/mosswork` 连接同一 Compose 网络中的 PostgreSQL。连接池是 `psycopg_pool`，写事务使用 `BEGIN`，领券与兑换在 PostgreSQL 上对凭证行执行 `SELECT … FOR UPDATE`。
 
+`MOSSWORK_PG_USER`、`MOSSWORK_PG_PASSWORD`、`MOSSWORK_PG_DB` 必须显式填写，Compose 不再内置默认口令。应用端口只绑定 `127.0.0.1`。公网流量走 edge（Nginx）或 tunnel（`cloudflared:2026.12.0`）。容器内的 Nginx / cloudflared 属于受信代理：设置 `TRUSTED_PROXY_CIDRS`（事件 Compose 默认包含 Docker 私网网段）后，限流读取 `CF-Connecting-IP`，否则读取最右侧的 `X-Forwarded-For`。
+
 ## Nginx 与 Cloudflare Tunnel
 
 同一域名承载内置 H5 `/e/:qrToken` 时启用 edge profile。Nginx 把 `/` 反代到 mosswork，并加上 `Referrer-Policy: no-referrer`。

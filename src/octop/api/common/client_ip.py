@@ -5,16 +5,18 @@ on it can be reset by varying one header. The rules here keep that header usable
 behind a reverse proxy while refusing to trust it from an arbitrary peer:
 
 * The direct peer address is always trusted.
-* ``X-Forwarded-For`` is honoured only when the peer is the loopback interface,
-  i.e. a proxy on this host (or in the same pod).
-* From that header the **right-most** entry is taken. A trusted proxy appends the
-  address it observed, so the right-most value is the one it actually saw; values
-  to its left may have been supplied by the client itself.
+* Forwarded headers are honoured only when the peer is loopback or belongs to
+  ``TRUSTED_PROXY_CIDRS`` (Docker bridge networks, Nginx, cloudflared).
+* Behind Cloudflare, ``CF-Connecting-IP`` is the client address those proxies saw.
+* Otherwise the **right-most** ``X-Forwarded-For`` hop is used. A trusted proxy
+  appends the address it observed; values to its left may have been supplied by
+  the client itself.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import os
 from typing import Any
 
 UNKNOWN_CLIENT = "unknown"
@@ -33,8 +35,36 @@ def _is_loopback(address: str) -> bool:
         return False
 
 
+def _trusted_proxy(address: str) -> bool:
+    if _is_loopback(address):
+        return True
+    raw = os.environ.get("TRUSTED_PROXY_CIDRS", "")
+    try:
+        peer = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            if peer in ipaddress.ip_network(item, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _header(request: Any, name: str) -> str:
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return ""
+    value = headers.get(name)
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _forwarded_for_rightmost(request: Any) -> str:
-    raw = request.headers.get("x-forwarded-for")
+    raw = _header(request, "x-forwarded-for")
     if not raw:
         return ""
     hops = [part.strip() for part in raw.split(",") if part.strip()]
@@ -49,7 +79,15 @@ def resolve_client_ip(request: Any) -> str:
     bucket rather than giving each request a fresh one.
     """
     peer = _peer_address(request)
-    if peer and _is_loopback(peer):
+    if peer and _trusted_proxy(peer):
+        cloudflare = _header(request, "cf-connecting-ip")
+        if cloudflare:
+            try:
+                ipaddress.ip_address(cloudflare)
+            except ValueError:
+                cloudflare = ""
+            if cloudflare:
+                return cloudflare
         forwarded = _forwarded_for_rightmost(request)
         if forwarded:
             return forwarded

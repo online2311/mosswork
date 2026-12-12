@@ -7,6 +7,8 @@ const _STREAM_ERROR_KEYS = [
   "stream_errors.rate_limit",
   "stream_errors.auth",
   "stream_errors.insufficient_balance",
+  "stream_errors.credit_exhausted",
+  "stream_errors.tool_forbidden",
   "stream_errors.context_length",
   "stream_errors.recursion_limit",
   "stream_errors.timeout_network",
@@ -104,6 +106,17 @@ export function classifyChatStreamError(
   if (!msg && !raw) return null;
   const lower = msg.toLowerCase();
   const compact = lower.replace(/[_\s]/g, "");
+
+  if (lower.includes("credit_exhausted") || lower.includes("token credit exhausted")) {
+    return "stream_errors.credit_exhausted";
+  }
+  if (
+    lower.includes("server_tool_denied") ||
+    lower.includes("server tool denied") ||
+    msg.includes("当前账号无权使用该工具")
+  ) {
+    return "stream_errors.tool_forbidden";
+  }
 
   if (
     lower.includes("outside root directory") ||

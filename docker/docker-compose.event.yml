@@ -21,9 +21,9 @@ services:
     image: pgvector/pgvector:pg16
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${MOSSWORK_PG_USER:-mosswork}
-      POSTGRES_PASSWORD: ${MOSSWORK_PG_PASSWORD:-mosswork}
-      POSTGRES_DB: ${MOSSWORK_PG_DB:-mosswork}
+      POSTGRES_USER: ${MOSSWORK_PG_USER:?set MOSSWORK_PG_USER}
+      POSTGRES_PASSWORD: ${MOSSWORK_PG_PASSWORD:?set MOSSWORK_PG_PASSWORD}
+      POSTGRES_DB: ${MOSSWORK_PG_DB:?set MOSSWORK_PG_DB}
     volumes:
       - mosswork_event_pg:/var/lib/postgresql/data
       - ./postgres/init-vector.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro
@@ -42,8 +42,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # Bind the app port on loopback only. Public traffic should enter through
+    # the edge (Nginx) or tunnel profile, not a world-routable :8088.
     ports:
-      - "${MOSSWORK_PORT:-8088}:8088"
+      - "127.0.0.1:${MOSSWORK_PORT:-8088}:8088"
     volumes:
       - ${MOSSWORK_DATA:-mosswork_event_data}:/data/.mosswork
     environment:
@@ -55,7 +57,8 @@ services:
       MOSSWORK_ADMIN_DISPLAY_NAME: ${MOSSWORK_ADMIN_DISPLAY_NAME:-Admin}
       MOSSWORK_DEFAULT_PASSWORD: ${MOSSWORK_DEFAULT_PASSWORD:-}
       MOSSWORK_DATABASE_DRIVER: postgresql
-      MOSSWORK_DATABASE_URL: postgresql://${MOSSWORK_PG_USER:-mosswork}:${MOSSWORK_PG_PASSWORD:-mosswork}@postgres:5432/${MOSSWORK_PG_DB:-mosswork}
+      MOSSWORK_DATABASE_URL: postgresql://${MOSSWORK_PG_USER}:${MOSSWORK_PG_PASSWORD}@postgres:5432/${MOSSWORK_PG_DB}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8}
       MOSSWORK_COMPANY_URL: ${MOSSWORK_COMPANY_URL:-}
       MOSSWORK_CORS_ORIGINS: ${MOSSWORK_CORS_ORIGINS:-}
       MOSSWORK_CREDIT_MAX_CONCURRENT_STREAMS: ${MOSSWORK_CREDIT_MAX_CONCURRENT_STREAMS:-3}
@@ -88,7 +91,7 @@ services:
 
   cloudflared:
     profiles: ["tunnel"]
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.0
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:

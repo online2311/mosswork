@@ -3,6 +3,8 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button, Input } from "antd";
 import { request, setAuthToken } from "../../api/request";
 
+const consumedHandoffs = new Set<string>();
+
 type LoginResult = {
   access_token: string;
   user: { locale?: string };
@@ -51,7 +53,8 @@ export default function PhoneLoginTab() {
     meta.content = "no-referrer";
     document.head.append(meta);
     const token = params.get("handoff_token");
-    if (!token) return () => meta.remove();
+    if (!token || consumedHandoffs.has(token)) return () => meta.remove();
+    consumedHandoffs.add(token);
     void request<Handoff>(`/api/auth/phone/handoff?handoff_token=${encodeURIComponent(token)}`)
       .then((payload) => {
         setPhone(payload.phone);
