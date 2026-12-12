@@ -371,7 +371,7 @@ def test_reconciliation_window_does_not_change_conservation(tmp_path: Path) -> N
 
     from openpyxl import load_workbook
 
-    from octop.infra.credits.reconcile import build_reconciliation_xlsx
+    from octop.infra.credits.reconcile import build_reconciliation_xlsx, reconciliation_overview
 
     pool, admin = _db(tmp_path)
     _campaign(pool, admin, slug="recon", amount_micro_cny=100_000, auto_redeem_on_claim=True)
@@ -384,6 +384,13 @@ def test_reconciliation_window_does_not_change_conservation(tmp_path: Path) -> N
     assert rows["conservation_error_micro_cny"] == 0
     assert rows["window_delta_micro_cny"] == 0
     assert rows["ledger_delta_micro_cny"] == 100_000
+    snapshot = reconciliation_overview(pool, campaign_id=1, start=10**12, end=10**12)
+    assert snapshot["conservation_ok"] is True
+    assert snapshot["window_delta_micro_cny"] == 0
+    assert snapshot["ledger_delta_micro_cny"] == 100_000
+    assert snapshot["issued_count"] == 1
+    assert snapshot["redeemed_count"] == 1
+    assert snapshot["ledger"] == []
 
 
 def test_server_tool_guard_rejects_external_shell(tmp_path: Path) -> None:

@@ -1,95 +1,268 @@
-import { useEffect, useState } from "react";
-import { Modal } from "antd";
+import { useCallback, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Alert, Button, Drawer, Input, Modal, Table, Tag, Tooltip } from "antd";
+import { Wallet } from "lucide-react";
 import { request } from "../api/request";
+import { apiErrorMessage } from "../utils/apiError";
+import { message } from "../utils/antdMessage";
+import { useServerTimezone } from "../hooks/useServerTimezone";
+import { formatServerDateTime } from "../utils/formatMessageTime";
+import styles from "./CreditBadge.module.less";
+
+type Grant = {
+  id: number;
+  remaining_cny: string;
+  expires_at: number;
+};
 
 type Summary = {
   billing_enabled: boolean;
   available_cny: string;
   available_micro_cny: number;
-  pending_vouchers: { voucher_code: string; amount_cny: string; campaign_name: string }[];
+  pending_vouchers: {
+    voucher_code: string;
+    amount_cny: string;
+    campaign_name: string;
+  }[];
+  active_grants: Grant[];
 };
 
-type Ledger = { items: { id: number; kind: string; delta_cny: string; created_at: number }[] };
+type LedgerItem = {
+  id: number;
+  kind: string;
+  delta_cny: string;
+  created_at: number;
+  model_ref?: string | null;
+};
 
-export default function CreditBadge() {
+type Ledger = {
+  items: LedgerItem[];
+  total: number;
+  page: number;
+  page_size: number;
+};
+
+const WEEK_SECONDS = 7 * 24 * 60 * 60;
+
+function kindColor(kind: string): string {
+  if (kind === "redeem") return "success";
+  if (kind === "consume") return "processing";
+  if (kind === "adjust") return "warning";
+  if (kind === "expire") return "error";
+  return "default";
+}
+
+export default function CreditBadge({
+  compact = false,
+}: {
+  compact?: boolean;
+}) {
+  const { t } = useTranslation();
+  const timeZone = useServerTimezone();
   const [summary, setSummary] = useState<Summary | null>(null);
   const [open, setOpen] = useState(false);
-  const [ledger, setLedger] = useState<Ledger["items"]>([]);
+  const [ledger, setLedger] = useState<LedgerItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
   const [code, setCode] = useState("");
+  const [redeeming, setRedeeming] = useState(false);
 
-  function reload() {
+  const reload = useCallback(() => {
     void request<Summary>("/api/credits/summary")
       .then((payload) => {
         setSummary(payload);
         const pending = payload.pending_vouchers[0];
-        if (pending && sessionStorage.getItem("mosswork:credit-activate") !== "1") {
+        if (
+          pending &&
+          sessionStorage.getItem("mosswork:credit-activate") !== "1"
+        ) {
           sessionStorage.setItem("mosswork:credit-activate", "1");
           Modal.confirm({
-            title: `激活 ¥${pending.amount_cny} 权益`,
+            centered: true,
+            title: t("credits.activateTitle", { amount: pending.amount_cny }),
             content: pending.campaign_name,
-            okText: "立即激活",
+            okText: t("credits.activateOk"),
+            cancelText: t("common.cancel"),
             onOk: () =>
               request("/api/credits/redeem", {
                 method: "POST",
                 body: JSON.stringify({ voucher_code: pending.voucher_code }),
-              }).then(() => reload()),
+              })
+                .then(() => {
+                  message.success(t("credits.redeemOk"));
+                  reload();
+                })
+                .catch((exc: unknown) => {
+                  message.error(
+                    apiErrorMessage(exc, t("credits.redeemFailed"), t),
+                  );
+                  return Promise.reject(exc);
+                }),
           });
         }
       })
       .catch(() => setSummary(null));
+  }, [t]);
+
+  function loadLedger(nextPage: number) {
+    void request<Ledger>(
+      `/api/credits/ledger?page=${nextPage}&page_size=20`,
+    ).then((payload) => {
+      setLedger(payload.items);
+      setTotal(payload.total);
+      setPage(payload.page);
+    });
   }
 
   useEffect(() => {
     reload();
-  }, []);
+  }, [reload]);
 
   if (!summary?.billing_enabled) return null;
 
+  const soon = summary.active_grants.find(
+    (grant) =>
+      grant.expires_at > 0 &&
+      grant.expires_at - Math.floor(Date.now() / 1000) < WEEK_SECONDS,
+  );
+  const kindLabel = (kind: string) => {
+    if (kind === "redeem") return t("credits.kindRedeem");
+    if (kind === "consume") return t("credits.kindConsume");
+    if (kind === "adjust") return t("credits.kindAdjust");
+    if (kind === "expire") return t("credits.kindExpire");
+    return kind;
+  };
+
+  const button = (
+    <button
+      type="button"
+      className={`${styles.badge} ${compact ? styles.badgeCompact : ""}`}
+      aria-label={t("credits.badgeLabel", { amount: summary.available_cny })}
+      onClick={() => {
+        setOpen(true);
+        loadLedger(1);
+      }}
+    >
+      <Wallet size={15} />
+      {compact ? null : (
+        <span className={styles.amount}>¥{summary.available_cny}</span>
+      )}
+    </button>
+  );
+
   return (
-    <div style={{ padding: "8px 12px", fontSize: 13 }}>
-      <button
-        type="button"
-        onClick={() => {
-          setOpen(true);
-          void request<Ledger>("/api/credits/ledger?page=1&page_size=20").then((payload) =>
-            setLedger(payload.items),
-          );
-        }}
-        style={{ fontWeight: 650, background: "transparent", border: 0, cursor: "pointer" }}
-      >
-        ¥{summary.available_cny}
-      </button>
-      <Modal
+    <div className={styles.wrap}>
+      {compact ? (
+        <Tooltip title={`¥${summary.available_cny}`} placement="right">
+          {button}
+        </Tooltip>
+      ) : (
+        button
+      )}
+      <Drawer
+        title={t("credits.ledger")}
         open={open}
-        title="额度流水"
-        onCancel={() => setOpen(false)}
-        footer={null}
+        onClose={() => setOpen(false)}
+        width={420}
+        destroyOnClose
       >
-        {summary.available_micro_cny <= 0 ? <p>额度已用尽，暂时无法继续对话。</p> : null}
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!code) return;
-            void request("/api/credits/redeem", {
-              method: "POST",
-              body: JSON.stringify({ voucher_code: code }),
-            }).then(() => {
-              setCode("");
-              reload();
-            });
-          }}
-        >
-          <input value={code} placeholder="兑换新优惠码" onChange={(event) => setCode(event.target.value)} />
-          <button type="submit">兑换</button>
-        </form>
-        <ul>
-          {ledger.map((item) => (
-            <li key={item.id}>
-              {item.kind} {item.delta_cny}
-            </li>
-          ))}
-        </ul>
-      </Modal>
+        <div className={styles.section}>
+          <p className={styles.balance}>
+            <span className={styles.balanceUnit}>¥</span>
+            {summary.available_cny}
+          </p>
+          {summary.available_micro_cny <= 0 ? (
+            <Alert
+              type="warning"
+              showIcon
+              message={t("credits.exhausted")}
+              description={t("credits.exhaustedHint")}
+            />
+          ) : null}
+          {soon ? (
+            <Alert
+              type="info"
+              showIcon
+              message={t("credits.expiring")}
+              description={t("credits.expiringHint", {
+                amount: soon.remaining_cny,
+                date: formatServerDateTime(soon.expires_at, timeZone),
+              })}
+            />
+          ) : null}
+          <form
+            className={styles.redeemRow}
+            onSubmit={(event) => {
+              event.preventDefault();
+              const voucher = code.trim();
+              if (!voucher) return;
+              setRedeeming(true);
+              void request("/api/credits/redeem", {
+                method: "POST",
+                body: JSON.stringify({ voucher_code: voucher }),
+              })
+                .then(() => {
+                  setCode("");
+                  message.success(t("credits.redeemOk"));
+                  reload();
+                  loadLedger(1);
+                })
+                .catch((exc: unknown) => {
+                  message.error(
+                    apiErrorMessage(exc, t("credits.redeemFailed"), t),
+                  );
+                })
+                .finally(() => setRedeeming(false));
+            }}
+          >
+            <Input
+              value={code}
+              placeholder={t("credits.redeemPlaceholder")}
+              onChange={(event) => setCode(event.target.value)}
+            />
+            <Button htmlType="submit" type="primary" loading={redeeming}>
+              {t("credits.redeem")}
+            </Button>
+          </form>
+          <Table
+            size="small"
+            rowKey="id"
+            dataSource={ledger}
+            pagination={{
+              current: page,
+              pageSize: 20,
+              total,
+              showSizeChanger: false,
+              onChange: (next) => loadLedger(next),
+            }}
+            locale={{ emptyText: t("credits.emptyLedger") }}
+            columns={[
+              {
+                title: t("promos.colKind"),
+                dataIndex: "kind",
+                render: (kind: string) => (
+                  <Tag color={kindColor(kind)}>{kindLabel(kind)}</Tag>
+                ),
+              },
+              {
+                title: t("promos.colDelta"),
+                dataIndex: "delta_cny",
+                render: (value: string) => (
+                  <span className={styles.ledgerAmount}>
+                    {value.startsWith("-") ? value : `+${value}`}
+                  </span>
+                ),
+              },
+              {
+                title: t("promos.colTime"),
+                dataIndex: "created_at",
+                render: (value: number) =>
+                  formatServerDateTime(value, timeZone),
+              },
+            ]}
+          />
+        </div>
+      </Drawer>
     </div>
   );
 }

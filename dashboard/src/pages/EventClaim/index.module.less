@@ -1,0 +1,151 @@
+.page {
+  box-sizing: border-box;
+  display: flex;
+  justify-content: center;
+  min-height: 100dvh;
+  padding: max(24px, env(safe-area-inset-top)) 16px
+    max(32px, env(safe-area-inset-bottom));
+  background: var(--fn-bg-layout);
+  color: var(--fn-text-primary);
+  font-family: var(--fn-font-family);
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  align-content: start;
+  width: 100%;
+  max-width: 440px;
+  margin-top: 4vh;
+  padding: 28px 24px 24px;
+  border: 1px solid var(--fn-border-primary);
+  border-radius: 6px;
+  background: var(--fn-bg-container);
+}
+
+.brand {
+  --mosswork-brand-mark-width: 28px;
+  --mosswork-brand-mark-height: 32px;
+  --mosswork-brand-font-size: 24px;
+  --mosswork-brand-gap: 10px;
+}
+
+.title {
+  margin: 4px 0 0;
+  color: var(--fn-text-primary);
+  font-size: clamp(26px, 6vw, 32px);
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1.25;
+}
+
+.subtitle {
+  margin: 0;
+  color: var(--fn-text-secondary);
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: 1px solid var(--fn-border-primary);
+  border-radius: 999px;
+  background: var(--fn-bg-layout);
+  color: var(--fn-text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.chipAccent {
+  border-color: transparent;
+  background: var(--fn-bg-active);
+  color: var(--fn-text-brand);
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lead {
+  margin: 0;
+  color: var(--fn-text-secondary);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.captcha {
+  display: flex;
+  justify-content: center;
+  min-height: 65px;
+}
+
+.code {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px dashed var(--fn-border-primary);
+  border-radius: var(--fn-radius-md, 8px);
+  background: var(--fn-bg-code);
+  color: var(--fn-text-primary);
+  font-family: var(--fn-font-family-mono);
+  font-size: 22px;
+  letter-spacing: 0.04em;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 0 4px;
+}
+
+.stateIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--fn-bg-layout);
+  color: var(--fn-text-brand);
+}
+
+.stateTitle {
+  margin: 4px 0 0;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+}
+
+.stateBody {
+  margin: 0;
+  color: var(--fn-text-secondary);
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+@media (min-width: 768px) {
+  .card {
+    margin-top: 8vh;
+    padding: 32px;
+  }
+}

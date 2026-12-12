@@ -80,7 +80,9 @@ def build_reconciliation_xlsx(
     overview.append(["active_remaining_micro_cny", remaining])
     overview.append(["window_delta_micro_cny", window_delta])
     overview.append(["conservation_error_micro_cny", delta - remaining])
-    overview.append(["issued_cny", format_cny(sum(int(row["initial_micro_cny"]) for row in grants))])
+    overview.append(
+        ["issued_cny", format_cny(sum(int(row["initial_micro_cny"]) for row in grants))]
+    )
     overview.append(["remaining_cny", format_cny(remaining)])
 
     balances = book.create_sheet("balances")
@@ -130,9 +132,107 @@ def build_reconciliation_xlsx(
     return blob.getvalue()
 
 
-def _window(
-    campaign_id: int | None, start: int | None, end: int | None
-) -> tuple[str, list[Any]]:
+def reconciliation_overview(
+    db: DatabasePool,
+    *,
+    campaign_id: int | None,
+    start: int | None,
+    end: int | None,
+    ledger_limit: int = 80,
+) -> dict[str, Any]:
+    """JSON twin of the workbook overview.
+
+    Conservation uses the full campaign history. ``start`` / ``end`` filter only
+    the windowed ledger preview, matching the workbook sheets.
+    """
+    with db.connect() as conn:
+        campaign = None
+        if campaign_id is not None:
+            campaign = conn.execute(
+                "SELECT * FROM promo_campaigns WHERE id = ?", (campaign_id,)
+            ).fetchone()
+            if campaign is None:
+                raise MossworkError(ErrorCode.NOT_FOUND, "campaign not found")
+        ledger_where, params = _window(campaign_id, start, end)
+        grants_where = "1 = 1"
+        grant_params: list[Any] = []
+        if campaign_id is not None:
+            grants_where = "campaign_id = ?"
+            grant_params.append(campaign_id)
+        history = conn.execute(
+            f"SELECT delta_micro_cny, kind FROM credit_ledger WHERE {grants_where}",
+            grant_params,
+        ).fetchall()
+        ledger = conn.execute(
+            f"""
+            SELECT id, user_id, kind, delta_micro_cny, model_ref, created_at
+            FROM credit_ledger
+            WHERE {ledger_where}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (*params, max(1, ledger_limit)),
+        ).fetchall()
+        window_row = conn.execute(
+            "SELECT COALESCE(SUM(delta_micro_cny), 0) AS total "
+            f"FROM credit_ledger WHERE {ledger_where}",
+            params,
+        ).fetchone()
+        grants = conn.execute(
+            "SELECT initial_micro_cny, remaining_micro_cny, expired_at "
+            f"FROM credit_grants WHERE {grants_where}",
+            grant_params,
+        ).fetchall()
+        voucher_sql = "SELECT status, COUNT(*) AS n FROM promo_vouchers"
+        voucher_params: list[Any] = []
+        if campaign_id is not None:
+            voucher_sql += " WHERE campaign_id = ?"
+            voucher_params.append(campaign_id)
+        voucher_rows = conn.execute(voucher_sql + " GROUP BY status", voucher_params).fetchall()
+    counts = dict.fromkeys(("unclaimed", "claimed", "redeemed", "expired", "revoked"), 0)
+    for row in voucher_rows:
+        counts[str(row["status"])] = int(row["n"])
+    delta = sum(int(row["delta_micro_cny"]) for row in history)
+    consumed = sum(
+        -int(row["delta_micro_cny"])
+        for row in history
+        if str(row["kind"]) == "consume" and int(row["delta_micro_cny"]) < 0
+    )
+    remaining = sum(int(row["remaining_micro_cny"]) for row in grants if row["expired_at"] is None)
+    issued = sum(counts.values())
+    error = delta - remaining
+    return {
+        "campaign_id": campaign_id,
+        "campaign_slug": "" if campaign is None else str(campaign["slug"]),
+        "ledger_delta_micro_cny": delta,
+        "active_remaining_micro_cny": remaining,
+        "window_delta_micro_cny": 0 if window_row is None else int(window_row["total"]),
+        "conservation_error_micro_cny": error,
+        "conservation_ok": error == 0,
+        "issued_cny": format_cny(sum(int(row["initial_micro_cny"]) for row in grants)),
+        "remaining_cny": format_cny(remaining),
+        "consumed_cny": format_cny(consumed),
+        "issued_count": issued,
+        "claimed_count": counts["claimed"] + counts["redeemed"],
+        "redeemed_count": counts["redeemed"],
+        "expired_count": counts["expired"],
+        "revoked_count": counts["revoked"],
+        "unclaimed_count": counts["unclaimed"],
+        "ledger": [
+            {
+                "id": int(row["id"]),
+                "user_id": int(row["user_id"]),
+                "kind": str(row["kind"]),
+                "delta_cny": format_cny(int(row["delta_micro_cny"])),
+                "model_ref": row["model_ref"],
+                "created_at": int(row["created_at"]),
+            }
+            for row in ledger
+        ],
+    }
+
+
+def _window(campaign_id: int | None, start: int | None, end: int | None) -> tuple[str, list[Any]]:
     clauses = ["1 = 1"]
     params: list[Any] = []
     if campaign_id is not None:

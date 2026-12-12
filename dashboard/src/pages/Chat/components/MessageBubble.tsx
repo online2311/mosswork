@@ -619,12 +619,24 @@ function MessageBubble({
     if (message.status !== "error") return;
     const source = message.errorInfo?.message?.trim() || message.content;
     const key = classifyChatStreamError(source);
-    if (key !== "stream_errors.credit_exhausted" && key !== "stream_errors.tool_forbidden") return;
+    if (
+      key !== "stream_errors.credit_exhausted" &&
+      key !== "stream_errors.tool_forbidden"
+    )
+      return;
     const flag = `mosswork:notice:${key}:${message.id ?? source}`;
     if (sessionStorage.getItem(flag)) return;
     sessionStorage.setItem(flag, "1");
+    const exhausted = key === "stream_errors.credit_exhausted";
     Modal.warning({
-      title: key === "stream_errors.credit_exhausted" ? t("stream_errors.credit_exhausted") : t("stream_errors.tool_forbidden"),
+      centered: true,
+      title: exhausted
+        ? t("stream_errors.credit_exhausted")
+        : t("stream_errors.tool_forbidden"),
+      content: exhausted
+        ? t("stream_errors.credit_exhausted_detail")
+        : t("stream_errors.tool_forbidden_detail"),
+      okText: t("common.gotIt"),
     });
   }, [message.content, message.errorInfo, message.id, message.status, t]);
   const usageParts = useMemo(

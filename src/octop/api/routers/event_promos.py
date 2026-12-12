@@ -18,7 +18,7 @@ from octop.infra.agents.experts.default_agent import try_bootstrap_default_agent
 from octop.infra.auth.phone_sms import PhoneSmsService
 from octop.infra.auth.turnstile import public_turnstile
 from octop.infra.credits.billing import cny_to_micro
-from octop.infra.credits.reconcile import build_reconciliation_xlsx
+from octop.infra.credits.reconcile import build_reconciliation_xlsx, reconciliation_overview
 from octop.infra.errors import ErrorCode, MossworkError
 from octop.infra.users.identity import User
 
@@ -184,7 +184,9 @@ async def patch_campaign(
     )
 
 
-@admin_router.post("/campaigns/{campaign_id}/vouchers/batch", summary="Issue one-card-one-code vouchers")
+@admin_router.post(
+    "/campaigns/{campaign_id}/vouchers/batch", summary="Issue one-card-one-code vouchers"
+)
 async def issue_batch(
     campaign_id: int,
     body: BatchBody,
@@ -235,6 +237,19 @@ async def revoke_voucher(
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     return _promo(server).revoke(voucher_id, actor_id=user.id, note=body.note)
+
+
+@admin_router.get("/reconciliation", summary="Campaign reconciliation snapshot")
+async def reconciliation_snapshot(
+    campaign_id: int | None = None,
+    start: int | None = None,
+    end: int | None = None,
+    _user: User = Depends(require_admin()),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return reconciliation_overview(
+        server.services.db, campaign_id=campaign_id, start=start, end=end
+    )
 
 
 @admin_router.get("/reconciliation/export.xlsx", summary="Export campaign reconciliation")

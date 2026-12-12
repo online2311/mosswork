@@ -1,6 +1,37 @@
-import { useEffect, useState } from "react";
-import { Button, Form, Input, InputNumber, Switch, Table, Tabs } from "antd";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import {
+  Alert,
+  Button,
+  DatePicker,
+  Empty,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Typography,
+} from "antd";
+import type { Dayjs } from "dayjs";
+import { Coins, Download, MessageSquare, Scale, Ticket } from "lucide-react";
+import PageShell from "../../../layouts/PageShell";
+import TabBar, { type TabBarItem } from "../../../components/TabLabel/TabBar";
+import { TabPanelHeader } from "../../Settings/AdvancedSettings/TabPanelHeader";
 import { request, requestBlob } from "../../../api/request";
+import { apiErrorMessage } from "../../../utils/apiError";
+import { message } from "../../../utils/antdMessage";
+import { useServerTimezone } from "../../../hooks/useServerTimezone";
+import { formatServerDateTime } from "../../../utils/formatMessageTime";
+import styles from "./index.module.less";
+
+const { RangePicker } = DatePicker;
+
+type TabKey = "campaigns" | "reconcile" | "pricing" | "sms";
 
 type Campaign = {
   id: number;
@@ -9,12 +40,75 @@ type Campaign = {
   status: string;
   amount_cny: string;
   auto_redeem_on_claim: boolean;
-  counts?: Record<string, number>;
   consumed_cny?: string;
+  counts?: Record<string, number>;
 };
 
-type CatalogItem = { ref: string; model?: string; provider_name?: string; priced?: boolean };
-type PricingPayload = { items: { model_ref: string; enabled: boolean }[]; catalog: CatalogItem[] };
+type CatalogItem = {
+  ref: string;
+  model?: string;
+  provider_name?: string;
+  priced?: boolean;
+};
+
+type PricingRow = {
+  model_ref: string;
+  input_cny_per_1m: string;
+  output_cny_per_1m: string;
+  enabled: boolean;
+};
+
+type PricingPayload = { items: PricingRow[]; catalog: CatalogItem[] };
+
+type SmsConfig = {
+  provider: string;
+  configured: boolean;
+  sdk_app_id: string;
+  sign_name: string;
+  template_id: string;
+  region: string;
+  secret_id_set: boolean;
+  secret_key_set: boolean;
+};
+
+type Overview = {
+  conservation_ok: boolean;
+  conservation_error_micro_cny: number;
+  issued_count: number;
+  claimed_count: number;
+  redeemed_count: number;
+  consumed_cny: string;
+  remaining_cny: string;
+  expired_count: number;
+  revoked_count: number;
+  ledger: {
+    id: number;
+    user_id: number;
+    kind: string;
+    delta_cny: string;
+    model_ref?: string | null;
+    created_at: number;
+  }[];
+};
+
+const TABS: TabBarItem<TabKey>[] = [
+  { key: "campaigns", labelKey: "promos.tabs.campaigns", icon: Ticket },
+  { key: "reconcile", labelKey: "promos.tabs.reconcile", icon: Scale },
+  { key: "pricing", labelKey: "promos.tabs.pricing", icon: Coins },
+  { key: "sms", labelKey: "promos.tabs.sms", icon: MessageSquare },
+];
+
+function parseTab(raw: string | null): TabKey {
+  if (raw === "reconcile" || raw === "pricing" || raw === "sms") return raw;
+  return "campaigns";
+}
+
+function statusColor(status: string): string {
+  if (status === "active") return "success";
+  if (status === "paused") return "warning";
+  if (status === "ended") return "error";
+  return "default";
+}
 
 async function download(path: string, filename: string) {
   const blob = await requestBlob(path);
@@ -27,172 +121,811 @@ async function download(path: string, filename: string) {
 }
 
 export default function AdminPromosPage() {
+  const { t } = useTranslation();
+  const timeZone = useServerTimezone();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [activeTab, setActiveTab] = useState<TabKey>(() =>
+    parseTab(searchParams.get("tab")),
+  );
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
-  const [notice, setNotice] = useState("");
+  const [prices, setPrices] = useState<PricingRow[]>([]);
+  const [sms, setSms] = useState<SmsConfig | null>(null);
+  const [overview, setOverview] = useState<Overview | null>(null);
+  const [range, setRange] = useState<[Dayjs, Dayjs] | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [revokeOpen, setRevokeOpen] = useState(false);
+  const [priceOpen, setPriceOpen] = useState(false);
+  const [priceTarget, setPriceTarget] = useState<CatalogItem | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [testResult, setTestResult] = useState("");
 
-  async function reload() {
-    const payload = await request<{ items: Campaign[] }>("/api/admin/promos/campaigns");
+  const fail = useCallback(
+    (exc: unknown, fallback: string) => {
+      const text = apiErrorMessage(exc, fallback, t);
+      setLoadError(text);
+      message.error(text);
+    },
+    [t],
+  );
+
+  const reload = useCallback(async () => {
+    const payload = await request<{ items: Campaign[] }>(
+      "/api/admin/promos/campaigns",
+    );
     setCampaigns(payload.items);
-  }
-
-  useEffect(() => {
-    void reload().catch((exc: unknown) => setNotice(exc instanceof Error ? exc.message : "加载失败"));
-    void request<PricingPayload>("/api/admin/pricing")
-      .then((payload) => setCatalog(payload.catalog ?? []))
-      .catch(() => setCatalog([]));
+    setLoadError("");
   }, []);
 
-  return (
-    <div style={{ padding: 24 }}>
-      <h1>活动与额度</h1>
-      {notice ? <p role="alert">{notice}</p> : null}
-      <Tabs
-        items={[
+  const loadPricing = useCallback(async () => {
+    const payload = await request<PricingPayload>("/api/admin/pricing");
+    setCatalog(payload.catalog ?? []);
+    setPrices(payload.items ?? []);
+  }, []);
+
+  useEffect(() => {
+    void reload().catch((exc: unknown) => fail(exc, t("promos.loadFailed")));
+    void loadPricing().catch(() => {
+      setCatalog([]);
+      setPrices([]);
+    });
+    void request<SmsConfig>("/api/admin/sms-config")
+      .then(setSms)
+      .catch(() => setSms(null));
+  }, [fail, loadPricing, reload, t]);
+
+  useEffect(() => {
+    setActiveTab(parseTab(searchParams.get("tab")));
+  }, [searchParams]);
+
+  const selectTab = (key: TabKey) => {
+    setActiveTab(key);
+    if (key === "campaigns") {
+      searchParams.delete("tab");
+      setSearchParams(searchParams, { replace: true });
+    } else {
+      setSearchParams({ tab: key }, { replace: true });
+    }
+  };
+
+  const rangeQuery = useMemo(() => {
+    if (!range) return "";
+    const start = range[0].startOf("day").unix();
+    const end = range[1].endOf("day").unix();
+    return `&start=${start}&end=${end}`;
+  }, [range]);
+
+  const loadOverview = useCallback(async () => {
+    const campaign = selected == null ? "" : `campaign_id=${selected}`;
+    const query = [campaign, rangeQuery.replace(/^&/, "")]
+      .filter(Boolean)
+      .join("&");
+    const payload = await request<Overview>(
+      `/api/admin/promos/reconciliation${query ? `?${query}` : ""}`,
+    );
+    setOverview(payload);
+  }, [rangeQuery, selected]);
+
+  useEffect(() => {
+    if (activeTab !== "reconcile") return;
+    void loadOverview().catch((exc: unknown) =>
+      fail(exc, t("promos.loadFailed")),
+    );
+  }, [activeTab, fail, loadOverview, t]);
+
+  const selectedCampaign = campaigns.find((row) => row.id === selected) ?? null;
+
+  const statusLabel = (status: string) => {
+    if (status === "active") return t("promos.statusActive");
+    if (status === "paused") return t("promos.statusPaused");
+    if (status === "ended") return t("promos.statusEnded");
+    if (status === "draft") return t("promos.statusDraft");
+    return status;
+  };
+
+  const kindLabel = (kind: string) => {
+    if (kind === "redeem") return t("credits.kindRedeem");
+    if (kind === "consume") return t("credits.kindConsume");
+    if (kind === "adjust") return t("credits.kindAdjust");
+    if (kind === "expire") return t("credits.kindExpire");
+    return kind;
+  };
+
+  async function exportFile(format: "csv" | "zip" | "xlsx") {
+    if (selected == null) return;
+    setBusy(true);
+    try {
+      if (format === "xlsx") {
+        await download(
+          `/api/admin/promos/reconciliation/export.xlsx?campaign_id=${selected}${rangeQuery}`,
+          "reconciliation.xlsx",
+        );
+      } else {
+        await download(
+          `/api/admin/promos/campaigns/${selected}/vouchers/export?format=${format}`,
+          format === "csv" ? "vouchers.csv" : "vouchers.zip",
+        );
+      }
+      message.success(t("common.savedToDownloads"));
+    } catch (exc: unknown) {
+      fail(exc, t("promos.downloadFailed"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const kpis = overview
+    ? [
+        {
+          label: t("promos.kpiIssued"),
+          value: String(overview.issued_count),
+          unit: t("promos.kpiUnitCount"),
+        },
+        {
+          label: t("promos.kpiClaimed"),
+          value: String(overview.claimed_count),
+          unit: t("promos.kpiUnitCount"),
+        },
+        {
+          label: t("promos.kpiRedeemed"),
+          value: String(overview.redeemed_count),
+          unit: t("promos.kpiUnitCount"),
+        },
+        {
+          label: t("promos.kpiConsumed"),
+          value: overview.consumed_cny,
+          unit: t("promos.kpiUnitMoney"),
+        },
+        {
+          label: t("promos.kpiRemaining"),
+          value: overview.remaining_cny,
+          unit: t("promos.kpiUnitMoney"),
+        },
+        {
+          label: t("promos.kpiExpired"),
+          value: String(overview.expired_count),
+          unit: t("promos.kpiUnitCount"),
+        },
+        {
+          label: t("promos.kpiRevoked"),
+          value: String(overview.revoked_count),
+          unit: t("promos.kpiUnitCount"),
+        },
+      ]
+    : [];
+
+  const campaignsPanel = (
+    <div className={styles.stack}>
+      <TabPanelHeader
+        icon={<Ticket size={22} />}
+        title={t("promos.tabs.campaigns")}
+        description={t("promos.campaignsHint")}
+        actions={
+          <Button type="primary" onClick={() => setCreateOpen(true)}>
+            {t("promos.create")}
+          </Button>
+        }
+      />
+      {loadError && activeTab === "campaigns" ? (
+        <Alert type="error" showIcon message={loadError} />
+      ) : null}
+      <Table
+        rowKey="id"
+        dataSource={campaigns}
+        pagination={false}
+        locale={{ emptyText: <Empty description={t("promos.empty")} /> }}
+        rowSelection={{
+          type: "radio",
+          selectedRowKeys: selected == null ? [] : [selected],
+          onChange: (keys) => setSelected(Number(keys[0])),
+        }}
+        columns={[
+          { title: t("promos.colSlug"), dataIndex: "slug" },
+          { title: t("promos.colName"), dataIndex: "name" },
           {
-            key: "campaigns",
-            label: "活动",
-            children: (
-              <>
-                <Form
-                  layout="vertical"
-                  initialValues={{ amount_cny: "1000.00", valid_days: 365, auto_redeem_on_claim: true, status: "active" }}
-                  onFinish={(values: Record<string, unknown>) => {
-                    void request<Campaign>("/api/admin/promos/campaigns", {
-                      method: "POST",
-                      body: JSON.stringify(values),
-                    })
-                      .then(async (created) => {
-                        setSelected(created.id);
-                        await reload();
-                      })
-                      .catch((exc: unknown) => setNotice(exc instanceof Error ? exc.message : "创建失败"));
-                  }}
-                >
-                  <Form.Item name="slug" label="活动标识" rules={[{ required: true }]}><Input /></Form.Item>
-                  <Form.Item name="name" label="活动名称" rules={[{ required: true }]}><Input /></Form.Item>
-                  <Form.Item name="subtitle" label="副标题"><Input /></Form.Item>
-                  <Form.Item name="amount_cny" label="单卡面额（元）"><Input /></Form.Item>
-                  <Form.Item name="valid_days" label="有效天数"><InputNumber min={1} /></Form.Item>
-                  <Form.Item name="auto_redeem_on_claim" label="领券即自动激活" valuePropName="checked"><Switch /></Form.Item>
-                  <Form.Item name="status" label="状态"><Input /></Form.Item>
-                  <Button htmlType="submit" type="primary">创建活动</Button>
-                </Form>
-                <Table
-                  rowKey="id"
-                  dataSource={campaigns}
-                  pagination={false}
-                  onRow={(row) => ({ onClick: () => setSelected(row.id) })}
-                  columns={[
-                    { title: "标识", dataIndex: "slug" },
-                    { title: "名称", dataIndex: "name" },
-                    { title: "状态", dataIndex: "status" },
-                    { title: "面额", dataIndex: "amount_cny" },
-                    { title: "已消耗", dataIndex: "consumed_cny" },
-                  ]}
-                />
-                {selected ? (
-                  <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
-                    <Button
-                      onClick={() => {
-                        const count = Number(window.prompt("发行张数", "10") || "0");
-                        const batch_no = window.prompt("批次号", "BATCH-A") || "BATCH-A";
-                        void request(`/api/admin/promos/campaigns/${selected}/vouchers/batch`, {
-                          method: "POST",
-                          body: JSON.stringify({ count, batch_no, code_prefix: "YSS" }),
-                        }).then(() => reload());
-                      }}
-                    >
-                      批量生成
-                    </Button>
-                    <Button onClick={() => void download(`/api/admin/promos/campaigns/${selected}/vouchers/export?format=csv`, "vouchers.csv")}>下载 CSV</Button>
-                    <Button onClick={() => void download(`/api/admin/promos/campaigns/${selected}/vouchers/export?format=zip`, "vouchers.zip")}>下载二维码 ZIP</Button>
-                    <Button onClick={() => void download(`/api/admin/promos/reconciliation/export.xlsx?campaign_id=${selected}`, "reconciliation.xlsx")}>导出对账</Button>
-                    <Button
-                      danger
-                      onClick={() => {
-                        const id = window.prompt("作废凭证数字 id");
-                        if (!id) return;
-                        void request(`/api/admin/promos/vouchers/${id}/revoke`, {
-                          method: "POST",
-                          body: JSON.stringify({ note: "operator revoke" }),
-                        }).then(() => reload());
-                      }}
-                    >
-                      作废凭证
-                    </Button>
-                  </div>
-                ) : null}
-              </>
+            title: t("promos.colStatus"),
+            dataIndex: "status",
+            render: (status: string) => (
+              <Tag color={statusColor(status)}>{statusLabel(status)}</Tag>
             ),
           },
+          { title: t("promos.colAmount"), dataIndex: "amount_cny" },
           {
-            key: "pricing",
-            label: "模型计价",
-            children: (
-              <>
-                <ul>
-                  {catalog.map((item) => (
-                    <li key={item.ref} style={{ color: item.priced ? "inherit" : "#c2410c" }}>
-                      {item.ref} {item.priced ? "已定价" : "未定价"}
-                    </li>
-                  ))}
-                </ul>
-                <Form
-                  layout="vertical"
-                  onFinish={(values: { model_ref: string; input_cny_per_1m: string; output_cny_per_1m: string }) => {
-                    void request("/api/admin/pricing", { method: "PUT", body: JSON.stringify(values) }).then(() =>
-                      request<PricingPayload>("/api/admin/pricing").then((payload) => setCatalog(payload.catalog ?? [])),
-                    );
-                  }}
-                >
-                  <Form.Item name="model_ref" label="model_ref" rules={[{ required: true }]}><Input /></Form.Item>
-                  <Form.Item name="input_cny_per_1m" label="输入元/百万 token" rules={[{ required: true }]}><Input /></Form.Item>
-                  <Form.Item name="output_cny_per_1m" label="输出元/百万 token" rules={[{ required: true }]}><Input /></Form.Item>
-                  <Button htmlType="submit">保存单价</Button>
-                </Form>
-              </>
-            ),
+            title: t("promos.colConsumed"),
+            dataIndex: "consumed_cny",
+            render: (value: string | undefined) => value || "0.00",
           },
           {
-            key: "sms",
-            label: "短信",
-            children: (
-              <Form
-                layout="vertical"
-                onFinish={(values: Record<string, string>) => {
-                  void request("/api/admin/sms-config", { method: "PUT", body: JSON.stringify(values) }).then(() =>
-                    setNotice("短信配置已保存"),
-                  );
+            title: t("promos.colIssued"),
+            render: (_value, row: Campaign) =>
+              Object.values(row.counts ?? {}).reduce(
+                (sum, count) => sum + count,
+                0,
+              ),
+          },
+        ]}
+      />
+      {selectedCampaign ? (
+        <div className={styles.toolbar}>
+          <Typography.Text type="secondary">
+            {t("promos.selectedHint", { name: selectedCampaign.name })}
+          </Typography.Text>
+          <div className={styles.actions}>
+            <Button onClick={() => setBatchOpen(true)}>
+              {t("promos.batch")}
+            </Button>
+            <Button
+              icon={<Download size={14} />}
+              loading={busy}
+              onClick={() => void exportFile("csv")}
+            >
+              {t("promos.exportCsv")}
+            </Button>
+            <Button
+              icon={<Download size={14} />}
+              loading={busy}
+              onClick={() => void exportFile("zip")}
+            >
+              {t("promos.exportZip")}
+            </Button>
+            <Button
+              icon={<Download size={14} />}
+              loading={busy}
+              onClick={() => void exportFile("xlsx")}
+            >
+              {t("promos.exportExcel")}
+            </Button>
+            <Button danger onClick={() => setRevokeOpen(true)}>
+              {t("promos.revoke")}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const reconcilePanel = (
+    <div className={styles.stack}>
+      <TabPanelHeader
+        icon={<Scale size={22} />}
+        title={t("promos.tabs.reconcile")}
+        description={t("promos.conservationHint")}
+      />
+      <div className={styles.filters}>
+        <Select
+          style={{ minWidth: 220 }}
+          value={selected ?? "all"}
+          options={[
+            { value: "all", label: t("promos.allCampaigns") },
+            ...campaigns.map((row) => ({ value: row.id, label: row.name })),
+          ]}
+          onChange={(value) =>
+            setSelected(value === "all" ? null : Number(value))
+          }
+        />
+        <RangePicker
+          value={range}
+          onChange={(value) => {
+            if (value && value[0] && value[1]) setRange([value[0], value[1]]);
+            else setRange(null);
+          }}
+        />
+        {overview ? (
+          <Tag color={overview.conservation_ok ? "success" : "error"}>
+            {overview.conservation_ok
+              ? t("promos.conservationOk")
+              : t("promos.conservationBad", {
+                  amount: overview.conservation_error_micro_cny,
+                })}
+          </Tag>
+        ) : null}
+        <Button
+          icon={<Download size={14} />}
+          disabled={selected == null}
+          loading={busy}
+          onClick={() => void exportFile("xlsx")}
+        >
+          {t("promos.exportExcel")}
+        </Button>
+      </div>
+      <div className={styles.kpiGrid}>
+        {kpis.map((item) => (
+          <div key={item.label} className={styles.kpi}>
+            <p className={styles.kpiLabel}>{item.label}</p>
+            <p className={styles.kpiValue}>
+              {item.value}
+              <span className={styles.kpiUnit}>{item.unit}</span>
+            </p>
+          </div>
+        ))}
+      </div>
+      <Table
+        rowKey="id"
+        dataSource={overview?.ledger ?? []}
+        pagination={{ pageSize: 20, hideOnSinglePage: true }}
+        locale={{ emptyText: <Empty description={t("promos.ledgerEmpty")} /> }}
+        columns={[
+          {
+            title: t("promos.colTime"),
+            dataIndex: "created_at",
+            render: (value: number) => formatServerDateTime(value, timeZone),
+          },
+          {
+            title: t("promos.colKind"),
+            dataIndex: "kind",
+            render: (kind: string) => <Tag>{kindLabel(kind)}</Tag>,
+          },
+          {
+            title: t("promos.colDelta"),
+            dataIndex: "delta_cny",
+            render: (value: string) => (
+              <span
+                className={
+                  value.startsWith("-") ? styles.amountNeg : styles.amountPos
+                }
+              >
+                {value.startsWith("-") ? value : `+${value}`}
+              </span>
+            ),
+          },
+          { title: t("promos.colUser"), dataIndex: "user_id" },
+          {
+            title: t("promos.colModel"),
+            dataIndex: "model_ref",
+            render: (value: string | null | undefined) => value || "—",
+          },
+        ]}
+      />
+    </div>
+  );
+
+  const pricingPanel = (
+    <div className={styles.stack}>
+      <TabPanelHeader
+        icon={<Coins size={22} />}
+        title={t("promos.tabs.pricing")}
+        description={t("promos.pricingHint")}
+      />
+      <Table
+        rowKey="ref"
+        dataSource={catalog}
+        pagination={{ pageSize: 20, hideOnSinglePage: true }}
+        locale={{ emptyText: <Empty description={t("promos.pricingEmpty")} /> }}
+        columns={[
+          { title: t("promos.pricingRef"), dataIndex: "ref" },
+          {
+            title: t("promos.colName"),
+            render: (_value, row: CatalogItem) =>
+              [row.provider_name, row.model].filter(Boolean).join(" · ") || "—",
+          },
+          {
+            title: t("promos.colStatus"),
+            dataIndex: "priced",
+            render: (priced: boolean | undefined) =>
+              priced ? (
+                <Tag color="success">{t("promos.pricingPriced")}</Tag>
+              ) : (
+                <Tag color="warning">{t("promos.pricingUnpriced")}</Tag>
+              ),
+          },
+          {
+            title: t("common.actions"),
+            render: (_value, row: CatalogItem) => (
+              <Button
+                type="link"
+                onClick={() => {
+                  setPriceTarget(row);
+                  setPriceOpen(true);
                 }}
               >
-                <Form.Item name="provider" label="provider" initialValue="tencent"><Input /></Form.Item>
-                <Form.Item name="sdk_app_id" label="sdk_app_id"><Input /></Form.Item>
-                <Form.Item name="sign_name" label="sign_name"><Input /></Form.Item>
-                <Form.Item name="template_id" label="template_id"><Input /></Form.Item>
-                <Form.Item name="region" label="region" initialValue="ap-guangzhou"><Input /></Form.Item>
-                <Form.Item name="secret_id" label="secret_id"><Input.Password /></Form.Item>
-                <Form.Item name="secret_key" label="secret_key"><Input.Password /></Form.Item>
-                <Button htmlType="submit" type="primary">保存</Button>
-                <Button
-                  style={{ marginLeft: 8 }}
-                  onClick={() => {
-                    const phone = window.prompt("测试手机号") || "";
-                    if (!phone) return;
-                    void request("/api/admin/sms-config/test", {
-                      method: "POST",
-                      body: JSON.stringify({ phone }),
-                    }).then(() => setNotice("测试短信已提交"));
-                  }}
-                >
-                  发送测试
-                </Button>
-              </Form>
+                {t("promos.pricingEdit")}
+              </Button>
             ),
           },
         ]}
       />
     </div>
+  );
+
+  const smsPanel = (
+    <div className={styles.stack}>
+      <TabPanelHeader
+        icon={<MessageSquare size={22} />}
+        title={t("promos.tabs.sms")}
+        description={t("promos.smsHint")}
+      />
+      <Form
+        key={sms?.provider ?? "sms"}
+        layout="vertical"
+        initialValues={{
+          provider: sms?.provider === "mock" ? "mock" : "tencent",
+          sdk_app_id: sms?.sdk_app_id ?? "",
+          sign_name: sms?.sign_name ?? "",
+          template_id: sms?.template_id ?? "",
+          region: sms?.region || "ap-guangzhou",
+        }}
+        onFinish={(values: Record<string, string>) => {
+          const body = {
+            ...values,
+            secret_id: values.secret_id || null,
+            secret_key: values.secret_key || null,
+          };
+          void request<SmsConfig>("/api/admin/sms-config", {
+            method: "PUT",
+            body: JSON.stringify(body),
+          })
+            .then((saved) => {
+              setSms(saved);
+              message.success(t("promos.smsSaved"));
+            })
+            .catch((exc: unknown) => fail(exc, t("common.saveFailed")));
+        }}
+      >
+        <Typography.Title level={5}>
+          {t("promos.smsGroupDelivery")}
+        </Typography.Title>
+        <Form.Item name="provider" label={t("promos.smsProvider")}>
+          <Select
+            options={[
+              { value: "tencent", label: "Tencent Cloud SMS" },
+              { value: "mock", label: "Mock" },
+            ]}
+          />
+        </Form.Item>
+        <Form.Item name="sdk_app_id" label={t("promos.smsAppId")}>
+          <Input />
+        </Form.Item>
+        <Form.Item name="sign_name" label={t("promos.smsSign")}>
+          <Input />
+        </Form.Item>
+        <Form.Item name="template_id" label={t("promos.smsTemplate")}>
+          <Input />
+        </Form.Item>
+        <Form.Item name="region" label={t("promos.smsRegion")}>
+          <Input />
+        </Form.Item>
+        <Typography.Title level={5}>
+          {t("promos.smsGroupSecrets")}
+        </Typography.Title>
+        <Form.Item name="secret_id" label={t("promos.smsSecretId")}>
+          <Input.Password
+            autoComplete="new-password"
+            placeholder={sms?.secret_id_set ? t("promos.smsSecretKept") : ""}
+          />
+        </Form.Item>
+        {sms?.secret_id_set ? (
+          <p className={styles.secretNote}>{t("promos.smsSecretKept")}</p>
+        ) : null}
+        <Form.Item name="secret_key" label={t("promos.smsSecretKey")}>
+          <Input.Password
+            autoComplete="new-password"
+            placeholder={sms?.secret_key_set ? t("promos.smsSecretKept") : ""}
+          />
+        </Form.Item>
+        {sms?.secret_key_set ? (
+          <p className={styles.secretNote}>{t("promos.smsSecretKept")}</p>
+        ) : null}
+        <Button htmlType="submit" type="primary">
+          {t("promos.smsSave")}
+        </Button>
+      </Form>
+      <Form
+        layout="vertical"
+        onFinish={(values: { phone: string }) => {
+          setTestResult("");
+          void request("/api/admin/sms-config/test", {
+            method: "POST",
+            body: JSON.stringify({ phone: values.phone }),
+          })
+            .then(() => {
+              setTestResult(t("promos.smsTestOk"));
+              message.success(t("promos.smsTestOk"));
+            })
+            .catch((exc: unknown) => {
+              const text = apiErrorMessage(exc, t("promos.smsTestFailed"), t);
+              setTestResult(text);
+              message.error(text);
+            });
+        }}
+      >
+        <Typography.Title level={5}>
+          {t("promos.smsGroupTest")}
+        </Typography.Title>
+        <Form.Item
+          name="phone"
+          label={t("promos.smsTestPhone")}
+          rules={[{ required: true, message: t("promos.smsTestPhone") }]}
+        >
+          <Input inputMode="tel" />
+        </Form.Item>
+        <Button htmlType="submit">{t("promos.smsTest")}</Button>
+        {testResult ? (
+          <Alert
+            style={{ marginTop: 12 }}
+            type="info"
+            showIcon
+            message={testResult}
+          />
+        ) : null}
+      </Form>
+    </div>
+  );
+
+  const body =
+    activeTab === "reconcile"
+      ? reconcilePanel
+      : activeTab === "pricing"
+      ? pricingPanel
+      : activeTab === "sms"
+      ? smsPanel
+      : campaignsPanel;
+
+  const existingPrice = prices.find(
+    (row) => row.model_ref === priceTarget?.ref,
+  );
+
+  return (
+    <PageShell.Tabbed
+      title={t("pageShell.adminPromos.title")}
+      subtitle={t("pageShell.adminPromos.subtitle")}
+      tabBar={<TabBar tabs={TABS} activeKey={activeTab} onChange={selectTab} />}
+    >
+      {body}
+      <Modal
+        title={t("promos.createTitle")}
+        open={createOpen}
+        onCancel={() => setCreateOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          initialValues={{
+            amount_cny: "1000.00",
+            valid_days: 365,
+            auto_redeem_on_claim: true,
+            status: "active",
+          }}
+          onFinish={(values: Record<string, unknown>) => {
+            void request<Campaign>("/api/admin/promos/campaigns", {
+              method: "POST",
+              body: JSON.stringify(values),
+            })
+              .then(async (created) => {
+                setSelected(created.id);
+                setCreateOpen(false);
+                message.success(t("promos.created"));
+                await reload();
+              })
+              .catch((exc: unknown) => fail(exc, t("promos.createFailed")));
+          }}
+        >
+          <Form.Item
+            name="slug"
+            label={t("promos.slug")}
+            rules={[{ required: true }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="name"
+            label={t("promos.name")}
+            rules={[{ required: true }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item name="subtitle" label={t("promos.subtitle")}>
+            <Input />
+          </Form.Item>
+          <Form.Item name="amount_cny" label={t("promos.amount")}>
+            <Input />
+          </Form.Item>
+          <Form.Item name="valid_days" label={t("promos.validDays")}>
+            <InputNumber min={1} style={{ width: "100%" }} />
+          </Form.Item>
+          <Form.Item name="status" label={t("promos.status")}>
+            <Select
+              options={[
+                { value: "draft", label: t("promos.statusDraft") },
+                { value: "active", label: t("promos.statusActive") },
+                { value: "paused", label: t("promos.statusPaused") },
+                { value: "ended", label: t("promos.statusEnded") },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item
+            name="auto_redeem_on_claim"
+            label={t("promos.autoRedeem")}
+            valuePropName="checked"
+          >
+            <Switch />
+          </Form.Item>
+          <Space>
+            <Button onClick={() => setCreateOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button htmlType="submit" type="primary">
+              {t("promos.create")}
+            </Button>
+          </Space>
+        </Form>
+      </Modal>
+      <Modal
+        title={t("promos.batchTitle")}
+        open={batchOpen}
+        onCancel={() => setBatchOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          initialValues={{ count: 10, batch_no: "BATCH-A", code_prefix: "YSS" }}
+          onFinish={(values: {
+            count: number;
+            batch_no: string;
+            code_prefix: string;
+          }) => {
+            if (selected == null) return;
+            void request(
+              `/api/admin/promos/campaigns/${selected}/vouchers/batch`,
+              {
+                method: "POST",
+                body: JSON.stringify(values),
+              },
+            )
+              .then(async () => {
+                setBatchOpen(false);
+                message.success(t("promos.batchOk", { count: values.count }));
+                await reload();
+              })
+              .catch((exc: unknown) => fail(exc, t("promos.loadFailed")));
+          }}
+        >
+          <Form.Item
+            name="count"
+            label={t("promos.batchCount")}
+            rules={[{ required: true }]}
+          >
+            <InputNumber min={1} max={5000} style={{ width: "100%" }} />
+          </Form.Item>
+          <Form.Item
+            name="batch_no"
+            label={t("promos.batchNo")}
+            rules={[{ required: true }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item name="code_prefix" label={t("promos.batchPrefix")}>
+            <Input />
+          </Form.Item>
+          <Space>
+            <Button onClick={() => setBatchOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button htmlType="submit" type="primary">
+              {t("promos.batch")}
+            </Button>
+          </Space>
+        </Form>
+      </Modal>
+      <Modal
+        title={t("promos.revokeTitle")}
+        open={revokeOpen}
+        onCancel={() => setRevokeOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Alert
+          type="warning"
+          showIcon
+          message={t("promos.revokeConfirm")}
+          style={{ marginBottom: 16 }}
+        />
+        <Form
+          layout="vertical"
+          onFinish={(values: { voucher_id: number; note?: string }) => {
+            void request(
+              `/api/admin/promos/vouchers/${values.voucher_id}/revoke`,
+              {
+                method: "POST",
+                body: JSON.stringify({
+                  note: values.note || "operator revoke",
+                }),
+              },
+            )
+              .then(async () => {
+                setRevokeOpen(false);
+                message.success(t("promos.revokeOk"));
+                await reload();
+              })
+              .catch((exc: unknown) => fail(exc, t("promos.loadFailed")));
+          }}
+        >
+          <Form.Item
+            name="voucher_id"
+            label={t("promos.revokeId")}
+            rules={[{ required: true }]}
+          >
+            <InputNumber min={1} style={{ width: "100%" }} />
+          </Form.Item>
+          <Form.Item name="note" label={t("promos.revokeNote")}>
+            <Input.TextArea rows={3} />
+          </Form.Item>
+          <Space>
+            <Button onClick={() => setRevokeOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button htmlType="submit" danger type="primary">
+              {t("promos.revoke")}
+            </Button>
+          </Space>
+        </Form>
+      </Modal>
+      <Modal
+        title={t("promos.pricingEdit")}
+        open={priceOpen}
+        onCancel={() => setPriceOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          initialValues={{
+            model_ref: priceTarget?.ref ?? "",
+            input_cny_per_1m: existingPrice?.input_cny_per_1m ?? "",
+            output_cny_per_1m: existingPrice?.output_cny_per_1m ?? "",
+          }}
+          onFinish={(values: {
+            model_ref: string;
+            input_cny_per_1m: string;
+            output_cny_per_1m: string;
+          }) => {
+            void request("/api/admin/pricing", {
+              method: "PUT",
+              body: JSON.stringify(values),
+            })
+              .then(async () => {
+                setPriceOpen(false);
+                message.success(t("common.saveSuccess"));
+                await loadPricing();
+              })
+              .catch((exc: unknown) => fail(exc, t("common.saveFailed")));
+          }}
+        >
+          <Form.Item
+            name="model_ref"
+            label={t("promos.pricingRef")}
+            rules={[{ required: true }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="input_cny_per_1m"
+            label={t("promos.pricingInput")}
+            rules={[{ required: true }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="output_cny_per_1m"
+            label={t("promos.pricingOutput")}
+            rules={[{ required: true }]}
+          >
+            <Input />
+          </Form.Item>
+          <Space>
+            <Button onClick={() => setPriceOpen(false)}>
+              {t("common.cancel")}
+            </Button>
+            <Button htmlType="submit" type="primary">
+              {t("promos.pricingSave")}
+            </Button>
+          </Space>
+        </Form>
+      </Modal>
+    </PageShell.Tabbed>
   );
 }

@@ -549,7 +549,7 @@ export default function Sidebar({
         justifyContent: isRailCollapsed ? "center" : "stretch",
       }}
     >
-      <CreditBadge />
+      <CreditBadge compact={isRailCollapsed} />
       <AvatarDropdown
         user={user}
         onUserChange={setUser}

@@ -183,7 +183,7 @@ export function EmployeeLogin() {
     {companyPhone ? <>
       <label htmlFor="company-phone">{text('手机号','Phone number')}</label>
       <input id="company-phone" type="tel" value={phone} onChange={e=>setPhone(e.target.value)} disabled={busy}/>
-      <button type="button" className="server-toggle" disabled={busy || remaining>0 || !phone.trim()} onClick={()=>{
+      <button type="button" className="code-send" disabled={busy || remaining>0 || !phone.trim()} onClick={()=>{
         void (async()=>{
           setBusy(true);setError('');
           try { await call('SendCompanyPhoneCode', address.trim(), phone.trim(), ''); setRemaining(60); }

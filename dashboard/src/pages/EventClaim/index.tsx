@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
+import { Alert, Button, Input, Spin, Tag } from "antd";
+import { Ban, CalendarX, Check, Copy, Link2Off, UserX } from "lucide-react";
+import BrandLockup from "../../components/BrandLockup";
 import { request } from "../../api/request";
+import { message } from "../../utils/antdMessage";
+import loginStyles from "../Login/Login.module.less";
+import styles from "./index.module.less";
 
 type VoucherView = {
   campaign: {
@@ -31,6 +38,8 @@ type TurnstileApi = {
   reset: (id?: string) => void;
 };
 
+type ExceptionKind = "revoked" | "ended" | "claimed" | "invalid";
+
 function turnstileApi(): TurnstileApi | undefined {
   return (window as unknown as { turnstile?: TurnstileApi }).turnstile;
 }
@@ -46,6 +55,7 @@ function useNoReferrer() {
 }
 
 export default function EventClaimPage() {
+  const { t } = useTranslation();
   const { qrToken = "" } = useParams();
   useNoReferrer();
   const [view, setView] = useState<VoucherView | null>(null);
@@ -57,24 +67,38 @@ export default function EventClaimPage() {
   const [result, setResult] = useState<ClaimResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [cooldown, setCooldown] = useState(0);
+  const [copied, setCopied] = useState(false);
   const widgetId = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     void request<VoucherView>(`/api/public/events/vouchers/${qrToken}`)
       .then(setView)
-      .catch((exc: unknown) => setError(exc instanceof Error ? exc.message : "无法打开礼卡"));
-  }, [qrToken]);
+      .catch((exc: unknown) =>
+        setError(
+          exc instanceof Error ? exc.message : t("eventClaim.invalidBody"),
+        ),
+      );
+  }, [qrToken, t]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
-    const timer = window.setTimeout(() => setCooldown((value) => Math.max(0, value - 1)), 1000);
+    const timer = window.setTimeout(
+      () => setCooldown((value) => Math.max(0, value - 1)),
+      1000,
+    );
     return () => window.clearTimeout(timer);
   }, [cooldown]);
 
   useEffect(() => {
-    if (!view || view.captcha.provider !== "turnstile" || !view.captcha.site_key) return;
+    if (
+      !view ||
+      view.captcha.provider !== "turnstile" ||
+      !view.captcha.site_key
+    )
+      return;
     const script = document.createElement("script");
-    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.src =
+      "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
     script.async = true;
     script.onload = () => {
       const host = document.getElementById("turnstile-host");
@@ -111,7 +135,7 @@ export default function EventClaimPage() {
       setCooldown(60);
       resetCaptcha();
     } catch (exc: unknown) {
-      setError(exc instanceof Error ? exc.message : "验证码发送失败");
+      setError(exc instanceof Error ? exc.message : t("eventClaim.sendFailed"));
       resetCaptcha();
     } finally {
       setBusy(false);
@@ -133,7 +157,9 @@ export default function EventClaimPage() {
       });
       setResult(payload);
     } catch (exc: unknown) {
-      setError(exc instanceof Error ? exc.message : "领取失败");
+      setError(
+        exc instanceof Error ? exc.message : t("eventClaim.claimFailed"),
+      );
     } finally {
       setBusy(false);
     }
@@ -146,95 +172,206 @@ export default function EventClaimPage() {
     view?.campaign.status === "ended" ||
     view?.campaign.status === "paused";
   const takenByOther = status === "claimed" || status === "redeemed";
-  const showForm = Boolean(view && (view.voucher.can_claim || view.voucher.can_recover) && !result && !blocked);
+  const showForm = Boolean(
+    view &&
+      (view.voucher.can_claim || view.voucher.can_recover) &&
+      !result &&
+      !blocked,
+  );
+
+  let exception: ExceptionKind | null = null;
+  if (!result && !showForm) {
+    if (status === "revoked") exception = "revoked";
+    else if (blocked) exception = "ended";
+    else if (takenByOther) exception = "claimed";
+    else if (!view && error) exception = "invalid";
+  }
+
+  const exceptionCopy: Record<
+    ExceptionKind,
+    { title: string; body: string; icon: typeof Ban }
+  > = {
+    revoked: {
+      title: t("eventClaim.revokedTitle"),
+      body: t("eventClaim.revokedBody"),
+      icon: Ban,
+    },
+    ended: {
+      title: t("eventClaim.endedTitle"),
+      body: t("eventClaim.endedBody"),
+      icon: CalendarX,
+    },
+    claimed: {
+      title: t("eventClaim.claimedTitle"),
+      body: t("eventClaim.claimedBody"),
+      icon: UserX,
+    },
+    invalid: {
+      title: t("eventClaim.invalidTitle"),
+      body: error || t("eventClaim.invalidBody"),
+      icon: Link2Off,
+    },
+  };
+
+  const state = exception ? exceptionCopy[exception] : null;
+  const StateIcon = state?.icon;
 
   return (
-    <main
-      style={{
-        minHeight: "100dvh",
-        boxSizing: "border-box",
-        display: "flex",
-        justifyContent: "center",
-        padding: "max(16px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom))",
-        background: "#f4f6f8",
-        fontFamily: "system-ui, sans-serif",
-      }}
-    >
-      <section style={{ width: "100%", maxWidth: 440, display: "grid", gap: 16, alignContent: "start" }}>
-        <h1 style={{ fontSize: "clamp(24px, 6vw, 32px)", margin: 0 }}>{view?.campaign.name ?? "活动礼卡"}</h1>
-        {view?.campaign.subtitle ? <p style={{ margin: 0, color: "#555" }}>{view.campaign.subtitle}</p> : null}
-        {view ? (
-          <p style={{ margin: 0 }}>
-            面额 ¥{view.campaign.amount_cny} · 兑换后 {view.campaign.valid_days} 天
-          </p>
+    <main className={styles.page}>
+      <section className={styles.card}>
+        <BrandLockup className={styles.brand} />
+        {!view && !error ? <Spin /> : null}
+        <h1 className={styles.title}>
+          {view?.campaign.name ?? t("eventClaim.fallbackTitle")}
+        </h1>
+        {view?.campaign.subtitle ? (
+          <p className={styles.subtitle}>{view.campaign.subtitle}</p>
         ) : null}
-        {blocked ? (
-          <p role="status">
-            {status === "revoked" ? "这张礼卡已作废。" : "活动已结束或礼卡已失效。"}
-          </p>
+        {view ? (
+          <div className={styles.chips}>
+            <span className={`${styles.chip} ${styles.chipAccent}`}>
+              {t("eventClaim.amount", { amount: view.campaign.amount_cny })}
+            </span>
+            <span className={styles.chip}>
+              {t("eventClaim.validDays", { days: view.campaign.valid_days })}
+            </span>
+          </div>
+        ) : null}
+        {state && StateIcon ? (
+          <div className={styles.state} role="status">
+            <span className={styles.stateIcon}>
+              <StateIcon size={22} />
+            </span>
+            <h2 className={styles.stateTitle}>{state.title}</h2>
+            <p className={styles.stateBody}>{state.body}</p>
+          </div>
         ) : null}
         {result ? (
-          <div style={{ display: "grid", gap: 8 }}>
-            <strong style={{ fontSize: 28, letterSpacing: 1 }}>{result.voucher_code}</strong>
-            <button
-              type="button"
-              onClick={() => void navigator.clipboard.writeText(result.voucher_code)}
+          <div className={styles.form}>
+            <p className={styles.code}>{result.voucher_code}</p>
+            <Button
+              icon={copied ? <Check size={16} /> : <Copy size={16} />}
+              onClick={() => {
+                void navigator.clipboard
+                  .writeText(result.voucher_code)
+                  .then(() => {
+                    setCopied(true);
+                    message.success(t("common.copied"));
+                  });
+              }}
             >
-              复制优惠码
-            </button>
-            <p>{result.auto_redeemed ? "额度已自动到账" : "请在登录后兑换"} · {result.status}</p>
-            <a href={result.web_login_url}>打开网页端</a>
-            <a href={result.client_downloads.macos_url}>下载 macOS</a>
-            <a href={result.client_downloads.windows_url}>下载 Windows</a>
+              {copied ? t("eventClaim.copied") : t("eventClaim.copy")}
+            </Button>
+            <Tag color={result.auto_redeemed ? "success" : "default"}>
+              {result.auto_redeemed
+                ? t("eventClaim.autoRedeemed")
+                : t("eventClaim.manualRedeem")}
+            </Tag>
+            <div className={styles.actions}>
+              <Button
+                className={loginStyles.submitButton}
+                type="primary"
+                size="large"
+                block
+                href={result.web_login_url}
+                style={{ borderRadius: 8, height: 40, fontWeight: 500 }}
+              >
+                {t("eventClaim.openWeb")}
+              </Button>
+              <Button
+                size="large"
+                block
+                href={result.client_downloads.macos_url}
+                style={{ borderRadius: 8 }}
+              >
+                {t("eventClaim.downloadMac")}
+              </Button>
+              <Button
+                size="large"
+                block
+                href={result.client_downloads.windows_url}
+                style={{ borderRadius: 8 }}
+              >
+                {t("eventClaim.downloadWindows")}
+              </Button>
+            </div>
           </div>
         ) : null}
         {showForm ? (
           <form
-            style={{ display: "grid", gap: 10 }}
+            className={styles.form}
             onSubmit={(event) => {
               event.preventDefault();
               void claim();
             }}
           >
-            <p>
+            <p className={styles.lead}>
               {view?.voucher.can_recover
-                ? "本人已领？验证手机号找回优惠码"
+                ? t("eventClaim.recoverHint")
                 : takenByOther
-                  ? "这张卡已被领取。如果是你领的，验证手机号即可找回。"
-                  : "手机号领取"}
+                ? t("eventClaim.takenHint")
+                : t("eventClaim.claimHint")}
             </p>
-            <input
-              placeholder="姓名（可选）"
+            <Input
+              placeholder={t("eventClaim.name")}
+              size="large"
               value={name}
               onChange={(event) => setName(event.target.value)}
-              style={{ fontSize: 16, padding: 10 }}
+              style={{ borderRadius: 8 }}
             />
-            <input
-              placeholder="手机号"
+            <Input
+              placeholder={t("eventClaim.phone")}
               inputMode="tel"
+              size="large"
               value={phone}
               onChange={(event) => setPhone(event.target.value)}
-              style={{ fontSize: 16, padding: 10 }}
+              style={{ borderRadius: 8 }}
             />
-            {view?.captcha.provider === "turnstile" ? <div id="turnstile-host" /> : null}
-            {view?.captcha.mock ? <p>本地校验已开启，将使用测试令牌。</p> : null}
-            <button type="button" disabled={busy || cooldown > 0} onClick={() => void sendCode()}>
-              {cooldown > 0 ? `${cooldown} 秒后可重发` : "获取验证码"}
-            </button>
-            <input
-              placeholder="短信验证码"
+            {view?.captcha.provider === "turnstile" ? (
+              <div id="turnstile-host" className={styles.captcha} />
+            ) : null}
+            {view?.captcha.mock ? (
+              <p className={styles.lead}>{t("eventClaim.mockCaptcha")}</p>
+            ) : null}
+            <Button
+              htmlType="button"
+              size="large"
+              block
+              disabled={busy || cooldown > 0}
+              onClick={() => void sendCode()}
+              style={{ borderRadius: 8, height: 40 }}
+            >
+              {cooldown > 0
+                ? t("eventClaim.resend", { seconds: cooldown })
+                : t("eventClaim.sendCode")}
+            </Button>
+            <Input
+              placeholder={t("eventClaim.smsCode")}
               inputMode="numeric"
+              size="large"
               value={code}
               onChange={(event) => setCode(event.target.value)}
-              style={{ fontSize: 16, padding: 10 }}
+              style={{ borderRadius: 8 }}
             />
-            <button type="submit" disabled={busy}>
-              {view?.voucher.can_recover ? "找回优惠码" : "领取"}
-            </button>
+            {error ? <Alert type="error" showIcon message={error} /> : null}
+            <Button
+              className={loginStyles.submitButton}
+              htmlType="submit"
+              type="primary"
+              size="large"
+              block
+              loading={busy}
+              style={{ borderRadius: 8, height: 40, fontWeight: 500 }}
+            >
+              {view?.voucher.can_recover
+                ? t("eventClaim.recover")
+                : t("eventClaim.claim")}
+            </Button>
           </form>
         ) : null}
-        {!view && !error ? <p>正在打开礼卡…</p> : null}
-        {error ? <p role="alert">{error}</p> : null}
+        {error && showForm ? null : error && !exception ? (
+          <Alert type="error" showIcon message={error} />
+        ) : null}
       </section>
     </main>
   );

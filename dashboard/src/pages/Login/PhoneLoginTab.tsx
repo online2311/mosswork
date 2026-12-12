@@ -1,7 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Button, Input } from "antd";
+import { useTranslation } from "react-i18next";
+import { Alert, Button, Input } from "antd";
+import { KeyRound, Smartphone } from "lucide-react";
 import { request, setAuthToken } from "../../api/request";
+import { message } from "../../utils/antdMessage";
+import styles from "./Login.module.less";
 
 const consumedHandoffs = new Set<string>();
 
@@ -15,7 +19,16 @@ type Handoff = {
   voucher_code?: string | null;
 };
 
+type TurnstileApi = {
+  render: (
+    el: HTMLElement,
+    options: { sitekey: string; callback: (token: string) => void },
+  ) => string;
+  reset: (id?: string) => void;
+};
+
 export default function PhoneLoginTab() {
+  const { t } = useTranslation();
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const [phone, setPhone] = useState("");
@@ -23,11 +36,24 @@ export default function PhoneLoginTab() {
   const [voucher, setVoucher] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
   const [captchaToken, setCaptchaToken] = useState("");
   const [captchaMode, setCaptchaMode] = useState("unconfigured");
+  const widgetId = useRef<string | undefined>(undefined);
 
   useEffect(() => {
-    void request<{ provider: string; site_key?: string; mock?: boolean }>("/api/auth/phone/captcha")
+    if (cooldown <= 0) return;
+    const timer = window.setTimeout(
+      () => setCooldown((value) => Math.max(0, value - 1)),
+      1000,
+    );
+    return () => window.clearTimeout(timer);
+  }, [cooldown]);
+
+  useEffect(() => {
+    void request<{ provider: string; site_key?: string; mock?: boolean }>(
+      "/api/auth/phone/captcha",
+    )
       .then((config) => {
         setCaptchaMode(config.mock ? "mock" : config.provider);
         if (config.provider === "turnstile" && config.site_key) {
@@ -36,9 +62,13 @@ export default function PhoneLoginTab() {
           script.async = true;
           script.onload = () => {
             const host = document.getElementById("phone-turnstile");
-            const widget = (window as unknown as { turnstile?: { render: (el: HTMLElement, options: { sitekey: string; callback: (token: string) => void }) => void } }).turnstile;
+            const widget = (window as unknown as { turnstile?: TurnstileApi })
+              .turnstile;
             if (host && widget && config.site_key) {
-              widget.render(host, { sitekey: config.site_key, callback: (token) => setCaptchaToken(token) });
+              widgetId.current = widget.render(host, {
+                sitekey: config.site_key,
+                callback: (token) => setCaptchaToken(token),
+              });
             }
           };
           document.head.append(script);
@@ -55,14 +85,23 @@ export default function PhoneLoginTab() {
     const token = params.get("handoff_token");
     if (!token || consumedHandoffs.has(token)) return () => meta.remove();
     consumedHandoffs.add(token);
-    void request<Handoff>(`/api/auth/phone/handoff?handoff_token=${encodeURIComponent(token)}`)
+    void request<Handoff>(
+      `/api/auth/phone/handoff?handoff_token=${encodeURIComponent(token)}`,
+    )
       .then((payload) => {
         setPhone(payload.phone);
         setVoucher(payload.voucher_code ?? "");
       })
-      .catch((exc: unknown) => setError(exc instanceof Error ? exc.message : "登录链接已失效"));
+      .catch(() => setError(t("login.phone.handoffInvalid")));
     return () => meta.remove();
-  }, [params]);
+  }, [params, t]);
+
+  function resetCaptcha() {
+    setCaptchaToken("");
+    const widget = (window as unknown as { turnstile?: TurnstileApi })
+      .turnstile;
+    if (widget && widgetId.current) widget.reset(widgetId.current);
+  }
 
   async function sendCode() {
     setBusy(true);
@@ -76,8 +115,14 @@ export default function PhoneLoginTab() {
           captcha_token: captchaMode === "mock" ? "mock-ok" : captchaToken,
         }),
       });
+      setCooldown(60);
+      resetCaptcha();
     } catch (exc: unknown) {
-      setError(exc instanceof Error ? exc.message : "发送失败");
+      const text =
+        exc instanceof Error ? exc.message : t("login.phone.sendFailed");
+      setError(text);
+      message.error(text);
+      resetCaptcha();
     } finally {
       setBusy(false);
     }
@@ -100,24 +145,84 @@ export default function PhoneLoginTab() {
       }
       navigate("/chat");
     } catch (exc: unknown) {
-      setError(exc instanceof Error ? exc.message : "登录失败");
+      const text = exc instanceof Error ? exc.message : t("login.phone.failed");
+      setError(text);
+      message.error(text);
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div style={{ display: "grid", gap: 12, width: "100%" }}>
-      <Input placeholder="手机号" value={phone} onChange={(event) => setPhone(event.target.value)} />
-      {captchaMode === "turnstile" ? <div id="phone-turnstile" /> : null}
-      <Button onClick={() => void sendCode()} loading={busy}>
-        获取验证码
+    <div className={styles.form}>
+      <Input
+        prefix={
+          <Smartphone
+            size={16}
+            style={{ color: "var(--fn-text-quaternary)" }}
+          />
+        }
+        placeholder={t("login.phone.number")}
+        size="large"
+        inputMode="tel"
+        value={phone}
+        onChange={(event) => setPhone(event.target.value)}
+        style={{ borderRadius: 8 }}
+      />
+      {captchaMode === "turnstile" ? (
+        <div
+          id="phone-turnstile"
+          style={{ display: "flex", justifyContent: "center" }}
+        />
+      ) : null}
+      <Button
+        size="large"
+        block
+        loading={busy}
+        disabled={cooldown > 0}
+        onClick={() => void sendCode()}
+        style={{ borderRadius: 8, height: 40 }}
+      >
+        {cooldown > 0
+          ? t("eventClaim.resend", { seconds: cooldown })
+          : t("login.phone.send")}
       </Button>
-      <Input placeholder="短信验证码" value={code} onChange={(event) => setCode(event.target.value)} />
-      {voucher ? <p>待兑换优惠码 {voucher}</p> : null}
-      {error ? <p>{error}</p> : null}
-      <Button type="primary" onClick={() => void login()} loading={busy}>
-        手机号登录
+      <Input
+        prefix={
+          <KeyRound size={16} style={{ color: "var(--fn-text-quaternary)" }} />
+        }
+        placeholder={t("login.phone.code")}
+        size="large"
+        inputMode="numeric"
+        value={code}
+        onChange={(event) => setCode(event.target.value)}
+        onPressEnter={() => void login()}
+        style={{ borderRadius: 8 }}
+      />
+      {voucher ? (
+        <div
+          style={{
+            marginTop: -8,
+            fontSize: 12,
+            lineHeight: 1.4,
+            color: "var(--fn-text-tertiary)",
+          }}
+        >
+          {t("login.phone.voucher", { code: voucher })}
+        </div>
+      ) : null}
+      {error ? <Alert type="error" showIcon message={error} /> : null}
+      <Button
+        className={styles.submitButton}
+        type="primary"
+        size="large"
+        block
+        loading={busy}
+        disabled={!phone || !code}
+        onClick={() => void login()}
+        style={{ borderRadius: 8, height: 40, fontWeight: 500 }}
+      >
+        {t("login.submit")}
       </Button>
     </div>
   );

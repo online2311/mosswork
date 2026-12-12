@@ -76,6 +76,7 @@ export const SIDEBAR_NAV_KEYS = [
   "models",
   "admin-storage",
   "admin-plugins",
+  "admin-promos",
   "admin-security",
   "admin-advanced",
 ] as const;
@@ -132,6 +133,7 @@ export const SIDEBAR_GROUPED_NAV_KEYS = [
   "models",
   "admin-storage",
   "admin-plugins",
+  "admin-promos",
   "admin-security",
   "admin-advanced",
   "agent-config",
