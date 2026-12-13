@@ -223,17 +223,12 @@ def sweep_pending(db: DatabasePool, *, now: int | None = None) -> int:
             continue
         status = provider.query(row)
         if status.paid:
-            with db.transaction() as conn:
-                updated = conn.execute(
-                    """
-                    UPDATE recharge_orders
-                    SET status = 'paid', payment_ref = ?, paid_at = ?, updated_at = ?
-                    WHERE id = ? AND status = 'pending'
-                    """,
-                    (status.provider_txn_id or f"query-{row['order_no']}", ts, ts, int(row["id"])),
-                )
-                if updated.rowcount == 1:
-                    RechargeService(db).credit(int(row["id"]), actor="query", now=ts, conn=conn)
+            RechargeService(db).credit_if_channel_paid(
+                int(row["id"]),
+                provider_txn_id=status.provider_txn_id or f"query-{row['order_no']}",
+                actor="query",
+                now=ts,
+            )
             continue
         with db.transaction() as conn:
             updated = conn.execute(

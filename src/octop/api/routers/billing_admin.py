@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query
+from fastapi.responses import Response as RawResponse
 from pydantic import BaseModel, Field
 
 from octop.api.deps import get_server, require_admin, require_permission
@@ -212,6 +213,29 @@ async def list_approvals(
     return {"items": _recharge(server).list_approvals()}
 
 
+class ApprovalRejectBody(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)
+
+
+@router.post("/approvals/{approval_id}/approve", summary="Approve a pending billing review")
+async def approve_request(
+    approval_id: int,
+    user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _recharge(server).approve_request(approval_id, actor_id=user.id)
+
+
+@router.post("/approvals/{approval_id}/reject", summary="Reject a pending billing review")
+async def reject_request(
+    approval_id: int,
+    body: ApprovalRejectBody,
+    user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _recharge(server).reject_request(approval_id, actor_id=user.id, reason=body.reason)
+
+
 @router.post("/recharge-orders", summary="Create an offline recharge order")
 async def create_offline(
     body: OfflineOrderBody,
@@ -315,6 +339,22 @@ async def finance_reconciliation(
 
     return reconciliation_overview(
         server.services.db, campaign_id=None, start=None, end=None, ledger_limit=20
+    )
+
+
+@router.get("/finance/reconciliation.xlsx", summary="Download the reconciliation workbook")
+async def finance_reconciliation_xlsx(
+    _user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> RawResponse:
+    from octop.infra.credits.reconcile import build_reconciliation_xlsx, reconciliation_filename
+
+    content = build_reconciliation_xlsx(server.services.db, campaign_id=None, start=None, end=None)
+    filename = reconciliation_filename(None, "export")
+    return RawResponse(
+        content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

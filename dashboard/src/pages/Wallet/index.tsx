@@ -31,6 +31,7 @@ export default function WalletPage() {
   const [orders, setOrders] = useState<OrderItem[]>([]);
   const [statement, setStatement] = useState<LedgerItem[]>([]);
   const [pendingOrder, setPendingOrder] = useState<string | null>(null);
+  const [payUrl, setPayUrl] = useState("");
   const [captcha, setCaptcha] = useState<CaptchaConfig>({
     provider: "unconfigured",
   });
@@ -82,6 +83,31 @@ export default function WalletPage() {
     document.body.appendChild(script);
   }, [captcha]);
 
+  useEffect(() => {
+    if (!pendingOrder) return;
+    let ticks = 0;
+    const timer = window.setInterval(() => {
+      ticks += 1;
+      void request<{ status: string }>(
+        `/credits/recharge-orders/${pendingOrder}`,
+      )
+        .then(async (order) => {
+          if (order.status === "credited" || order.status === "paid") {
+            window.clearInterval(timer);
+            message.success("充值已到账");
+            setPendingOrder(null);
+            setPayUrl("");
+            await reload();
+          } else if (ticks >= 20) {
+            window.clearInterval(timer);
+            message.warning("支付结果尚未确认，请稍后在充值记录中查看");
+          }
+        })
+        .catch(() => undefined);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [pendingOrder]);
+
   return (
     <div style={{ padding: 24, maxWidth: 960 }}>
       <Typography.Title level={3}>钱包</Typography.Title>
@@ -111,18 +137,21 @@ export default function WalletPage() {
           layout="inline"
           onFinish={async (values: { amount_cny: string }) => {
             try {
-              const created = await request<{ order_no: string }>(
-                "/credits/recharge-orders",
-                {
-                  method: "POST",
-                  headers: { "Idempotency-Key": `wallet-${Date.now()}` },
-                  body: JSON.stringify({
-                    amount_cny: values.amount_cny,
-                    provider: "mock",
-                  }),
-                },
-              );
+              const created = await request<{
+                order_no: string;
+                payment?: { code_url?: string };
+              }>("/credits/recharge-orders", {
+                method: "POST",
+                headers: { "Idempotency-Key": `wallet-${Date.now()}` },
+                body: JSON.stringify({
+                  amount_cny: values.amount_cny,
+                  provider: "mock",
+                }),
+              });
               setPendingOrder(created.order_no);
+              setPayUrl(
+                created.payment?.code_url || `mock://pay/${created.order_no}`,
+              );
               message.success("已创建充值单，请确认模拟支付");
               await reload();
             } catch (exc) {
@@ -138,25 +167,30 @@ export default function WalletPage() {
           </Button>
         </Form>
         {pendingOrder ? (
-          <Button
-            style={{ marginTop: 12 }}
-            onClick={() => {
-              void request(
-                `/credits/recharge-orders/${pendingOrder}/mock-pay`,
-                { method: "POST" },
-              )
-                .then(async () => {
-                  message.success("模拟支付已到账");
-                  setPendingOrder(null);
-                  await reload();
-                })
-                .catch((exc: unknown) =>
-                  message.error(apiErrorMessage(exc, "支付失败")),
-                );
-            }}
-          >
-            确认模拟支付 {pendingOrder}
-          </Button>
+          <div style={{ marginTop: 12 }}>
+            <Typography.Text>收银台：{payUrl}</Typography.Text>
+            <div style={{ marginTop: 8 }}>
+              <Button
+                style={{ marginTop: 12 }}
+                onClick={() => {
+                  void request(
+                    `/credits/recharge-orders/${pendingOrder}/mock-pay`,
+                    { method: "POST" },
+                  )
+                    .then(async () => {
+                      message.success("模拟支付已到账");
+                      setPendingOrder(null);
+                      await reload();
+                    })
+                    .catch((exc: unknown) =>
+                      message.error(apiErrorMessage(exc, "支付失败")),
+                    );
+                }}
+              >
+                确认模拟支付 {pendingOrder}
+              </Button>
+            </div>
+          </div>
         ) : null}
       </Card>
       <Card title="充值卡兑换" style={{ marginTop: 16 }}>

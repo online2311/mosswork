@@ -444,11 +444,13 @@ async def statements(
     user: User = Depends(current_user),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    return {
-        "month": month,
-        "user_id": user.id,
-        "items": ledger_page(server.services.db, user.id, page=1, page_size=50, kind="all"),
-    }
+    from octop.infra.credits.recharge import shanghai_month_bounds
+
+    start, end = shanghai_month_bounds(month)
+    page = ledger_page(
+        server.services.db, user.id, page=1, page_size=50, kind="all", start=start, end=end
+    )
+    return {"month": month, "user_id": user.id, "items": page["items"]}
 
 
 @router.put("/preferences", summary="Wallet notification preferences")
@@ -481,15 +483,12 @@ async def request_invoice(
     user: User = Depends(current_user),
     server: Any = Depends(get_server),
 ) -> dict[str, str]:
-    with server.services.db.transaction() as conn:
-        conn.execute(
-            "INSERT INTO audit_log(ts, actor, action, target, payload) VALUES (?, ?, ?, ?, ?)",
-            (
-                now_ts(),
-                user.username,
-                "credits.invoice.request",
-                str(user.id),
-                body.model_dump_json(),
-            ),
-        )
-    return {"status": "requested"}
+    from octop.infra.credits.recharge import RechargeService
+
+    return RechargeService(server.services.db).record_invoice(
+        user_id=user.id,
+        username=user.username,
+        title=body.title,
+        amount_cny=body.amount_cny,
+        order_no=body.order_no,
+    )

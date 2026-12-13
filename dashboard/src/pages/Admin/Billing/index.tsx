@@ -1,6 +1,16 @@
 import { useEffect, useState } from "react";
-import { Button, Card, Form, Input, Table, Tabs, Typography } from "antd";
-import { request } from "../../../api/request";
+import {
+  Button,
+  Card,
+  Checkbox,
+  Form,
+  Input,
+  Table,
+  Tabs,
+  Typography,
+} from "antd";
+import { getApiUrl } from "../../../api/config";
+import { getAuthToken, request } from "../../../api/request";
 import { apiErrorMessage } from "../../../utils/apiError";
 import { message } from "../../../utils/antdMessage";
 
@@ -321,6 +331,47 @@ export default function AdminBillingPage() {
                           <Button
                             onClick={() => {
                               void request(
+                                `/admin/refunds/${String(row.id)}/approve`,
+                                {
+                                  method: "POST",
+                                },
+                              )
+                                .then(() => message.success("已批准"))
+                                .catch((exc: unknown) =>
+                                  message.error(
+                                    apiErrorMessage(exc, "批准失败"),
+                                  ),
+                                );
+                            }}
+                          >
+                            批准
+                          </Button>
+                          <Button
+                            style={{ marginLeft: 8 }}
+                            onClick={() => {
+                              void request(
+                                `/admin/refunds/${String(row.id)}/mark-paid`,
+                                {
+                                  method: "POST",
+                                  body: JSON.stringify({
+                                    payout_ref: `pay-${String(row.id)}`,
+                                  }),
+                                },
+                              )
+                                .then(() => message.success("已登记打款"))
+                                .catch((exc: unknown) =>
+                                  message.error(
+                                    apiErrorMessage(exc, "登记失败"),
+                                  ),
+                                );
+                            }}
+                          >
+                            登记打款
+                          </Button>
+                          <Button
+                            style={{ marginLeft: 8 }}
+                            onClick={() => {
+                              void request(
                                 `/admin/refunds/${String(row.id)}/reject`,
                                 {
                                   method: "POST",
@@ -342,6 +393,8 @@ export default function AdminBillingPage() {
                     order_id: string;
                     amount_cny: string;
                     reason: string;
+                    payee_name: string;
+                    identity_verified?: boolean;
                   }) => {
                     try {
                       await request(
@@ -353,8 +406,10 @@ export default function AdminBillingPage() {
                             reason: values.reason,
                             idempotency_key: `rf-${Date.now()}`,
                             payout_method: "offline",
-                            identity_verified: true,
-                            payee_name: "同名账户",
+                            identity_verified: Boolean(
+                              values.identity_verified,
+                            ),
+                            payee_name: values.payee_name,
                           }),
                         },
                       );
@@ -372,6 +427,12 @@ export default function AdminBillingPage() {
                   </Form.Item>
                   <Form.Item name="reason" rules={[{ required: true }]}>
                     <Input placeholder="原因" />
+                  </Form.Item>
+                  <Form.Item name="payee_name" rules={[{ required: true }]}>
+                    <Input placeholder="收款人" />
+                  </Form.Item>
+                  <Form.Item name="identity_verified" valuePropName="checked">
+                    <Checkbox>已核验身份</Checkbox>
                   </Form.Item>
                   <Button htmlType="submit">申请退款</Button>
                 </Form>
@@ -414,6 +475,53 @@ export default function AdminBillingPage() {
                     { title: "类型", dataIndex: "kind" },
                     { title: "目标", dataIndex: "target_id" },
                     { title: "状态", dataIndex: "status" },
+                    {
+                      title: "操作",
+                      render: (_value, row) => (
+                        <>
+                          <Button
+                            onClick={() => {
+                              void request(
+                                `/admin/approvals/${String(row.id)}/approve`,
+                                {
+                                  method: "POST",
+                                },
+                              )
+                                .then(() => message.success("已批准复核"))
+                                .catch((exc: unknown) =>
+                                  message.error(
+                                    apiErrorMessage(exc, "批准失败"),
+                                  ),
+                                );
+                            }}
+                          >
+                            批准
+                          </Button>
+                          <Button
+                            style={{ marginLeft: 8 }}
+                            onClick={() => {
+                              void request(
+                                `/admin/approvals/${String(row.id)}/reject`,
+                                {
+                                  method: "POST",
+                                  body: JSON.stringify({
+                                    reason: "operator rejected",
+                                  }),
+                                },
+                              )
+                                .then(() => message.success("已驳回"))
+                                .catch((exc: unknown) =>
+                                  message.error(
+                                    apiErrorMessage(exc, "驳回失败"),
+                                  ),
+                                );
+                            }}
+                          >
+                            驳回
+                          </Button>
+                        </>
+                      ),
+                    },
                   ]}
                 />
               </Card>
@@ -611,6 +719,35 @@ export default function AdminBillingPage() {
                     { title: "错误", dataIndex: "last_error" },
                   ]}
                 />
+                <Form
+                  style={{ marginTop: 16 }}
+                  layout="inline"
+                  onFinish={async (values: {
+                    hold_id: string;
+                    reason: string;
+                  }) => {
+                    try {
+                      await request(
+                        `/admin/finance/holds/${values.hold_id}/writeoff`,
+                        {
+                          method: "POST",
+                          body: JSON.stringify({ reason: values.reason }),
+                        },
+                      );
+                      message.success("已核销");
+                    } catch (exc) {
+                      message.error(apiErrorMessage(exc, "核销失败"));
+                    }
+                  }}
+                >
+                  <Form.Item name="hold_id" rules={[{ required: true }]}>
+                    <Input placeholder="Hold ID" />
+                  </Form.Item>
+                  <Form.Item name="reason" rules={[{ required: true }]}>
+                    <Input placeholder="核销原因" />
+                  </Form.Item>
+                  <Button htmlType="submit">人工核销</Button>
+                </Form>
               </Card>
             ),
           },
@@ -712,6 +849,53 @@ export default function AdminBillingPage() {
                   }}
                 >
                   刷新三口径对账
+                </Button>
+                <Button
+                  style={{ marginLeft: 8 }}
+                  onClick={() => {
+                    void fetch(
+                      getApiUrl("/admin/finance/reconciliation.xlsx"),
+                      {
+                        headers: { Authorization: `Bearer ${getAuthToken()}` },
+                      },
+                    )
+                      .then((response) => response.blob())
+                      .then((blob) => {
+                        const url = URL.createObjectURL(blob);
+                        const link = document.createElement("a");
+                        link.href = url;
+                        link.download = "reconciliation.xlsx";
+                        link.click();
+                        URL.revokeObjectURL(url);
+                      });
+                  }}
+                >
+                  下载 Excel
+                </Button>
+                <Button
+                  style={{ marginLeft: 8 }}
+                  onClick={() => {
+                    const payload = reconcile as {
+                      buckets?: Record<string, { ledger_micro_cny: number }>;
+                    } | null;
+                    const lines = ["bucket,ledger_micro_cny"];
+                    Object.entries(payload?.buckets ?? {}).forEach(
+                      ([name, row]) => {
+                        lines.push(`${name},${row.ledger_micro_cny}`);
+                      },
+                    );
+                    const blob = new Blob([lines.join("\n")], {
+                      type: "text/csv",
+                    });
+                    const url = URL.createObjectURL(blob);
+                    const link = document.createElement("a");
+                    link.href = url;
+                    link.download = "reconciliation.csv";
+                    link.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                >
+                  下载 CSV
                 </Button>
                 <pre>{JSON.stringify(reconcile, null, 2)}</pre>
               </Card>

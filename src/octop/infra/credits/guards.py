@@ -90,6 +90,8 @@ _EVENT_ALLOWED_PREFIXES = (
     "/api/auth/login",
     "/api/auth/logout",
     "/api/auth/me",
+    "/api/auth/refresh",
+    "/api/auth/change-password",
     "/api/auth/captcha",
     "/api/auth/phone",
     "/api/i18n",

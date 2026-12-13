@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from octop.infra.credits.billing import (
     PLUGIN_PREFIX,
     ModelPricingRow,
+    _cost_micro,
     calculate_usage_micro_cny,
     credit_billing_enabled,
     expire_due_grants,
@@ -500,6 +501,7 @@ def _apply_settlement(
             allow_partial=True,
             dialect=db.dialect,
             hold_id=hold_id,
+            cost_micro_cny=_settlement_cost(pricing, hold, payload),
             meta={"hold_id": hold_id},
         )
     amount = int(hold["amount_micro_cny"])
@@ -518,20 +520,73 @@ def _apply_settlement(
         )
     linked = usage_log_id or hold["usage_log_id"]
     if linked is not None:
-        ledger_cost = conn.execute(
-            "SELECT COALESCE(SUM(cost_micro_cny), 0) AS total FROM credit_ledger WHERE hold_id = ?",
-            (hold_id,),
-        ).fetchone()
-        conn.execute(
-            """
-            UPDATE usage_log
-            SET billing_status = 'settled', sell_micro_cny = ?, cost_micro_cny = ?,
-                pricing_id = ?, billing_error = NULL
-            WHERE id = ?
-            """,
-            (cost, int(ledger_cost["total"]), pricing.id, int(linked)),
-        )
+        _sync_usage_log(conn, int(linked))
     return cost
+
+
+def _settlement_cost(pricing: Any, hold: Any, payload: dict[str, Any]) -> int:
+    """Cost of this hold from the pricing row's cost columns. Never leaves the ledger NULL."""
+    plugin = str(hold["kind"]) == "plugin" or str(pricing.model_ref).startswith("plugin:")
+    if plugin:
+        unit = pricing.cost_unit_price_micro_cny
+        if unit is None:
+            unit = pricing.cost_input_micro_cny_per_1m
+        count = int(payload.get("units") or 1)
+        return 0 if unit is None else int(unit) * max(0, count)
+    priced = _cost_micro(
+        uncached_input_tokens=int(payload.get("uncached_input_tokens") or 0),
+        cache_read_tokens=int(payload.get("cache_read_tokens") or 0),
+        cache_write_tokens=int(payload.get("cache_write_tokens") or 0),
+        output_tokens=int(payload.get("output_tokens") or 0),
+        pricing=pricing,
+    )
+    return 0 if priced is None else int(priced)
+
+
+def _sync_usage_log(conn: Any, usage_log_id: int) -> None:
+    """Sum every settled hold on this usage row. One hold must not replace the total."""
+    rows = conn.execute(
+        """
+        SELECT id, status, settled_micro_cny, pricing_id
+        FROM credit_holds WHERE usage_log_id = ?
+        """,
+        (usage_log_id,),
+    ).fetchall()
+    if not rows:
+        return
+    sell = sum(
+        int(row["settled_micro_cny"] or 0) for row in rows if str(row["status"]) == "settled"
+    )
+    ids = [int(row["id"]) for row in rows]
+    placeholders = ", ".join("?" for _ in ids)
+    cost_row = conn.execute(
+        f"SELECT COALESCE(SUM(cost_micro_cny), 0) AS total FROM credit_ledger WHERE hold_id IN ({placeholders})",
+        ids,
+    ).fetchone()
+    pricing_id = next((row["pricing_id"] for row in rows if row["pricing_id"] is not None), None)
+    held = any(str(row["status"]) == "held" for row in rows)
+    failed = any(str(row["status"]) == "settlement_failed" for row in rows)
+    if held and sell == 0:
+        conn.execute(
+            "UPDATE usage_log SET billing_status = 'pending' WHERE id = ?",
+            (usage_log_id,),
+        )
+        return
+    if held:
+        status = "pending"
+    elif failed:
+        status = "partial_failed"
+    else:
+        status = "settled"
+    conn.execute(
+        """
+        UPDATE usage_log
+        SET billing_status = ?, sell_micro_cny = ?, cost_micro_cny = ?, pricing_id = ?,
+            billing_error = NULL
+        WHERE id = ?
+        """,
+        (status, sell, int(cost_row["total"]), pricing_id, usage_log_id),
+    )
 
 
 def settle_turn(
@@ -590,34 +645,12 @@ def settle_turn(
             f"UPDATE credit_holds SET usage_log_id = ? WHERE id IN ({placeholders}) AND usage_log_id IS NULL",
             (usage_log_id, *ids),
         )
-        rows = conn.execute(
-            f"SELECT status, settled_micro_cny, pricing_id FROM credit_holds WHERE id IN ({placeholders})",
-            ids,
-        ).fetchall()
-        sell = sum(int(row["settled_micro_cny"] or 0) for row in rows)
-        pricing_id = next(
-            (row["pricing_id"] for row in rows if row["pricing_id"] is not None), None
-        )
-        cost_row = conn.execute(
-            f"SELECT COALESCE(SUM(cost_micro_cny), 0) AS total FROM credit_ledger WHERE hold_id IN ({placeholders})",
-            ids,
+        _sync_usage_log(conn, usage_log_id)
+        total = conn.execute(
+            "SELECT sell_micro_cny FROM usage_log WHERE id = ?",
+            (usage_log_id,),
         ).fetchone()
-        failed = any(str(row["status"]) == "settlement_failed" for row in rows)
-        conn.execute(
-            """
-            UPDATE usage_log
-            SET billing_status = ?, sell_micro_cny = ?, cost_micro_cny = ?, pricing_id = ?
-            WHERE id = ?
-            """,
-            (
-                "partial_failed" if failed else "settled",
-                sell,
-                int(cost_row["total"]),
-                pricing_id,
-                usage_log_id,
-            ),
-        )
-    return sell
+    return 0 if total is None or total["sell_micro_cny"] is None else int(total["sell_micro_cny"])
 
 
 def begin_plugin_hold(

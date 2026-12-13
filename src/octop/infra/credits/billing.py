@@ -85,6 +85,7 @@ class ModelPricingRow:
     cost_output_micro_cny_per_1m: int | None = None
     cost_cache_read_micro_cny_per_1m: int | None = None
     cost_cache_write_micro_cny_per_1m: int | None = None
+    cost_unit_price_micro_cny: int | None = None
     legacy_voice: bool = False
 
     @classmethod
@@ -106,6 +107,7 @@ class ModelPricingRow:
             cost_output_micro_cny_per_1m=_cell(row, "cost_output_micro_cny_per_1m"),
             cost_cache_read_micro_cny_per_1m=_cell(row, "cost_cache_read_micro_cny_per_1m"),
             cost_cache_write_micro_cny_per_1m=_cell(row, "cost_cache_write_micro_cny_per_1m"),
+            cost_unit_price_micro_cny=_cell(row, "cost_unit_price_micro_cny"),
             legacy_voice=legacy_voice,
         )
 
@@ -1450,9 +1452,17 @@ def ledger_page(
     page_size: int,
     kind: str,
     bucket: str | None = None,
+    start: int | None = None,
+    end: int | None = None,
 ) -> dict[str, Any]:
     where = "user_id = ?"
     params: list[Any] = [user_id]
+    if start is not None:
+        where += " AND created_at >= ?"
+        params.append(start)
+    if end is not None:
+        where += " AND created_at < ?"
+        params.append(end)
     if kind != "all":
         where += " AND kind = ?"
         params.append(kind)

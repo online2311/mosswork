@@ -54,6 +54,14 @@ class PaymentProvider(Protocol):
     def refund(self, order: Any, amount_micro_cny: int, refund_no: str) -> str: ...
 
 
+_channel_paid: set[str] = set()
+
+
+def mark_mock_channel_paid(order_no: str) -> None:
+    """Record a channel-side payment that has not arrived as a webhook."""
+    _channel_paid.add(order_no)
+
+
 class MockPaymentProvider:
     code = "mock"
 
@@ -100,34 +108,17 @@ class MockPaymentProvider:
         )
 
     def query(self, order: Any) -> PaymentStatus:
-        """Read the mock channel record. A lost webhook still reports a paid transaction."""
-        if self._db is None or order is None:
+        """Channel status, independent of the local payment_transactions row."""
+        if order is None:
             return PaymentStatus(paid=False, closed=False, amount_micro_cny=0, provider_txn_id="")
-        order_id = int(order["id"]) if "id" in order else None
-        with self._db.connect() as conn:
-            if order_id is None:
-                found = conn.execute(
-                    "SELECT id FROM recharge_orders WHERE order_no = ?",
-                    (str(order["order_no"]),),
-                ).fetchone()
-                order_id = None if found is None else int(found["id"])
-            txn = None
-            if order_id is not None:
-                txn = conn.execute(
-                    """
-                    SELECT status, amount_minor, provider_txn_id FROM payment_transactions
-                    WHERE order_id = ? AND kind = 'payment'
-                    ORDER BY id DESC LIMIT 1
-                    """,
-                    (order_id,),
-                ).fetchone()
-        if txn is None:
-            return PaymentStatus(paid=False, closed=False, amount_micro_cny=0, provider_txn_id="")
+        number = str(order["order_no"])
+        amount = int(order["principal_micro_cny"]) if "principal_micro_cny" in order else 0
+        paid = number in _channel_paid
         return PaymentStatus(
-            paid=str(txn["status"]) == "paid",
-            closed=str(txn["status"]) == "closed",
-            amount_micro_cny=int(txn["amount_minor"]),
-            provider_txn_id=str(txn["provider_txn_id"] or ""),
+            paid=paid,
+            closed=False,
+            amount_micro_cny=amount,
+            provider_txn_id=f"mock-{number}",
         )
 
     def close(self, order: Any) -> None:

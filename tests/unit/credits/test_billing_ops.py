@@ -620,6 +620,8 @@ def test_event_user_can_open_wallet_routes_and_not_admin() -> None:
     for path in (
         "/api/auth/me",
         "/api/auth/logout",
+        "/api/auth/refresh",
+        "/api/auth/change-password",
         "/api/uploads",
         "/api/preferences",
         "/api/slash",
@@ -1129,11 +1131,10 @@ def test_mismatch_alert_is_deduped_and_query_credits(
             "SELECT COUNT(*) AS n FROM audit_log WHERE action = 'credits.payment.alert'"
         ).fetchone()
     assert int(alerts["n"]) == 1
+    from octop.infra.payments import mark_mock_channel_paid
+
+    mark_mock_channel_paid(str(order["order_no"]))
     with pool.transaction() as conn:
-        conn.execute(
-            "UPDATE payment_transactions SET status = 'paid' WHERE order_id = ?",
-            (int(order["id"]),),
-        )
         conn.execute(
             "UPDATE recharge_orders SET expire_at = 1 WHERE id = ?",
             (int(order["id"]),),
@@ -1188,3 +1189,245 @@ def test_reverse_does_not_self_approve(tmp_path: Path, monkeypatch: pytest.Monke
     with pytest.raises(MossworkError) as denied:
         service.approve_refund(int(requested["id"]), actor_id=admin)
     assert denied.value.status == 403
+
+
+def test_hold_cost_accumulates_across_open_holds(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "cost-holds")
+    _enable(pool, user_id)
+    upsert_pricing(
+        pool,
+        model_ref="demo/m",
+        input_micro=1_000_000,
+        output_micro=1_000_000,
+        cache_read_micro=0,
+        cache_write_micro=0,
+        effective_from=1,
+        enabled=True,
+        actor_id=admin,
+        cost_input_micro=0,
+        cost_output_micro=500_000,
+        cost_cache_read_micro=0,
+        cost_cache_write_micro=0,
+    )
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=5_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+        conn.execute(
+            "INSERT INTO agents(agent_id, user_id, name, enabled, created_at, updated_at) "
+            "VALUES ('agt-cost', ?, 'a', 1, 1, 1)",
+            (user_id,),
+        )
+        conn.execute(
+            "INSERT INTO usage_log(ts, agent_id, user_id) VALUES (1, 'agt-cost', ?)",
+            (user_id,),
+        )
+        usage_id = int(conn.execute("SELECT id FROM usage_log").fetchone()[0])
+    first = place_hold(
+        pool,
+        user_id=user_id,
+        request_id="cost-a",
+        kind="model",
+        model_ref="demo/m",
+        amount=50_000,
+        max_slots=5,
+    )
+    second = place_hold(
+        pool,
+        user_id=user_id,
+        request_id="cost-b",
+        kind="model",
+        model_ref="demo/m",
+        amount=50_000,
+        max_slots=5,
+    )
+    assert first and second
+    settle_turn(
+        pool,
+        usage_log_id=usage_id,
+        user_id=user_id,
+        model_ref="demo/m",
+        usage={"output_tokens": 1_000_000},
+        turn_key=None,
+    )
+    with pool.connect() as conn:
+        early = conn.execute(
+            "SELECT billing_status, sell_micro_cny FROM usage_log WHERE id = ?",
+            (usage_id,),
+        ).fetchone()
+    assert early["billing_status"] == "pending"
+    assert early["sell_micro_cny"] is None
+    settle_hold(pool, int(first), {"output_tokens": 1000}, usage_log_id=usage_id)
+    settle_hold(pool, int(second), {"output_tokens": 2000}, usage_log_id=usage_id)
+    with pool.connect() as conn:
+        logged = conn.execute(
+            "SELECT billing_status, sell_micro_cny, cost_micro_cny FROM usage_log WHERE id = ?",
+            (usage_id,),
+        ).fetchone()
+        ledger_cost = conn.execute(
+            "SELECT COALESCE(SUM(cost_micro_cny), 0) AS total FROM credit_ledger WHERE user_id = ? AND kind = 'consume'",
+            (user_id,),
+        ).fetchone()
+    assert logged["billing_status"] == "settled"
+    assert int(logged["sell_micro_cny"]) == 3000
+    assert int(logged["cost_micro_cny"]) == int(ledger_cost["total"])
+    assert int(logged["cost_micro_cny"]) > 0
+
+
+def test_approval_is_unique_and_reviewed_by_someone_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MOSSWORK_CREDIT_APPROVAL_THRESHOLD_MICRO", "1")
+    pool, admin = _db(tmp_path)
+    reviewer = _user(pool, "reviewer")
+    service = RechargeService(pool)
+    order = service.create_offline(
+        user_id=admin,
+        principal_micro=2_000_000,
+        paid_micro=2_000_000,
+        method="cash",
+        payment_ref="APR-2",
+        payer_name="甲",
+        proof_file_ids=["a"],
+        idempotency_key="apr-2",
+        actor_id=admin,
+    )
+    with pytest.raises(MossworkError) as first:
+        service.confirm_paid(int(order["id"]), actor_id=admin, payment_ref="APR-2")
+    with pytest.raises(MossworkError) as second:
+        service.confirm_paid(int(order["id"]), actor_id=admin, payment_ref="APR-2")
+    assert first.value.details["approval_id"] == second.value.details["approval_id"]
+    with pool.connect() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM credit_approval_requests WHERE target_id = ?",
+            (int(order["id"]),),
+        ).fetchone()
+    assert int(count["n"]) == 1
+    with pytest.raises(MossworkError) as same:
+        service.approve_request(int(first.value.details["approval_id"]), actor_id=admin)
+    assert same.value.status == 403
+    service.approve_request(int(first.value.details["approval_id"]), actor_id=reviewer)
+    assert service._load_order(int(order["id"]))["status"] == "credited"
+
+
+def test_lost_webhook_is_recovered_by_query(tmp_path: Path) -> None:
+    from octop.infra.payments import mark_mock_channel_paid
+
+    pool, _admin = _db(tmp_path)
+    user_id = _user(pool, "channel")
+    _enable(pool, user_id)
+    service = RechargeService(pool)
+    order = service.create_online(
+        user_id=user_id, amount_micro=10_000_000, provider="mock", idempotency_key="ch-1"
+    )
+    mark_mock_channel_paid(str(order["order_no"]))
+    found = service.get_user_order(user_id, str(order["order_no"]), query=True)
+    assert found["status"] == "credited"
+    assert wallet_summary(pool, user_id)["available_micro_cny"] == 10_000_000
+
+
+def test_refund_approve_pay_and_reject(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MOSSWORK_CREDIT_APPROVAL_THRESHOLD_MICRO", "999999999999")
+    pool, admin = _db(tmp_path)
+    reviewer = _user(pool, "pay-reviewer")
+    user_id = _user(pool, "payer-refund")
+    service = RechargeService(pool)
+    order = service.create_offline(
+        user_id=user_id,
+        principal_micro=4_000_000,
+        paid_micro=4_000_000,
+        method="cash",
+        payment_ref="RF-PAY",
+        payer_name="甲",
+        proof_file_ids=["a"],
+        idempotency_key="rf-pay",
+        actor_id=admin,
+    )
+    service.confirm_paid(int(order["id"]), actor_id=admin, payment_ref="RF-PAY")
+    requested = service.request_refund(
+        int(order["id"]),
+        amount_micro=1_000_000,
+        reason="please refund",
+        actor_id=admin,
+        idempotency_key="rf-pay-1",
+        identity_verified=True,
+        payee_name="甲",
+    )
+    service.approve_refund(int(requested["id"]), actor_id=reviewer)
+    paid = service.mark_refund_paid(int(requested["id"]), payout_ref="bank-1", actor_id=reviewer)
+    assert paid["status"] == "paid"
+    other = service.create_offline(
+        user_id=user_id,
+        principal_micro=1_000_000,
+        paid_micro=1_000_000,
+        method="cash",
+        payment_ref="RF-NO",
+        payer_name="甲",
+        proof_file_ids=["b"],
+        idempotency_key="rf-no",
+        actor_id=admin,
+    )
+    service.confirm_paid(int(other["id"]), actor_id=admin, payment_ref="RF-NO")
+    rejected = service.request_refund(
+        int(other["id"]),
+        amount_micro=1_000_000,
+        reason="do not pay",
+        actor_id=admin,
+        idempotency_key="rf-no-1",
+        identity_verified=True,
+        payee_name="甲",
+    )
+    assert service.reject_refund(int(rejected["id"]), actor_id=reviewer)["status"] == "rejected"
+
+
+def test_invoice_statement_and_card_void(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "invoice-user")
+    service = RechargeService(pool)
+    assert (
+        service.record_invoice(
+            user_id=user_id, username="invoice-user", title="甲公司", amount_cny="10.00"
+        )["status"]
+        == "requested"
+    )
+    assert (
+        service.record_invoice(
+            user_id=user_id,
+            username="invoice-user",
+            title="甲公司",
+            amount_cny="10.00",
+            reversal=True,
+        )["status"]
+        == "reversal"
+    )
+    cards = CardService(pool, pepper=b"pepper")
+    created = cards.create_batch(
+        face_value_micro=1_000_000,
+        sale_price_micro=1_000_000,
+        quantity=1,
+        brand_code="1234",
+        sales_channel="gift",
+        actor_id=admin,
+    )
+    exported = cards.export_batch(int(created["id"]), actor_id=admin)
+    number = exported["pins"][0]["card_no"]
+    cards.stock_out(
+        int(created["id"]),
+        card_no_from=number,
+        card_no_to=number,
+        receiver="desk",
+        amount_received_micro=0,
+        actor_id=admin,
+        approver_id=None,
+    )
+    voided = cards.set_status(number, "voided", actor_id=admin)
+    assert voided["status"] == "voided"
