@@ -1474,7 +1474,9 @@ function ChatPageInner() {
       onSelectSession={(sessionId, agentId) => {
         setActiveAgent(agentId);
         if (agentId && agentId !== resolvedAgentId) {
-          void mossworkThreadsApi.rebind(agentId, sessionId).catch(() => {});
+          if (!eventAccount) {
+            void mossworkThreadsApi.rebind(agentId, sessionId).catch(() => {});
+          }
           navigate(`/chat/${agentId}/${sessionId}`);
           if (isMobile) setSidebarOpen(false);
           return;

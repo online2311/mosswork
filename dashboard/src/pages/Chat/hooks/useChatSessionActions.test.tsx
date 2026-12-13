@@ -3,6 +3,9 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import { useChatSessionActions } from "./useChatSessionActions";
+import { mossworkThreadsApi } from "../../../api/modules/mossworkThreads";
+import { CurrentUserProvider } from "../../../hooks/useCurrentUser";
+import type { MossworkUser } from "../../../api/modules/auth";
 import {
   appendUserMessage,
   getSnapshot,
@@ -88,5 +91,44 @@ describe("navigateToAgent", () => {
     expect(deleted).toBe(false);
     expect(navigateMock).not.toHaveBeenCalled();
     expect(getSnapshot(THREAD).messages).toHaveLength(1);
+  });
+
+  it("selects another session for an event account without rebinding", () => {
+    const user = {
+      id: 7,
+      username: "guest",
+      role: "external_event_user",
+      display_name: null,
+      locale: "zh",
+    } satisfies MossworkUser;
+    const { result } = renderHook(
+      () =>
+        useChatSessionActions({
+          resolvedAgentId: "agent-a",
+          activeThreadId: THREAD,
+          sessions: [],
+          isMobile: false,
+          setActiveAgent: vi.fn(),
+          setSidebarOpen: vi.fn(),
+          setSelectedModel: vi.fn(),
+          setHasBrowserTool: vi.fn(),
+          deleteSession: vi.fn(),
+          clearMessages: vi.fn(),
+          resetNavForAgentSwitch: vi.fn(),
+          markInitialNavDone: vi.fn(),
+        }),
+      {
+        wrapper: ({ children }) => (
+          <CurrentUserProvider user={user} setUser={() => undefined}>
+            <MemoryRouter>{children}</MemoryRouter>
+          </CurrentUserProvider>
+        ),
+      },
+    );
+    act(() => {
+      result.current.handleSelectSession("thr_other");
+    });
+    expect(navigateMock).toHaveBeenCalledWith("/chat/agent-a/thr_other");
+    expect(mossworkThreadsApi.rebind).not.toHaveBeenCalled();
   });
 });
