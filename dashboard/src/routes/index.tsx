@@ -35,6 +35,8 @@ const AdvancedSettingsPage = lazy(
 const AdminStoragePage = lazy(() => import("../pages/Admin/Storage"));
 const AdminPluginsPage = lazy(() => import("../pages/Admin/Plugins"));
 const AdminPromosPage = lazy(() => import("../pages/Admin/Promos"));
+const AdminBillingPage = lazy(() => import("../pages/Admin/Billing"));
+const WalletPage = lazy(() => import("../pages/Wallet"));
 const AgentConfigPage = lazy(() => import("../pages/Agent/Config"));
 
 // Misc
@@ -104,6 +106,8 @@ export const pathToKey: Record<string, string> = {
   "/admin/backend": "admin-storage",
   "/admin/plugins": "admin-plugins",
   "/admin/promos": "admin-promos",
+  "/admin/billing": "admin-billing",
+  "/wallet": "wallet",
   "/admin/advanced": "admin-advanced",
   "/admin/security": "admin-security",
 };
@@ -264,6 +268,8 @@ export const routeConfigs: RouteConfig[] = [
   { path: "/admin/agents", element: <Navigate to="/admin/users" replace /> },
   { path: "/admin/plugins", element: <AdminPluginsPage /> },
   { path: "/admin/promos", element: <AdminPromosPage /> },
+  { path: "/admin/billing", element: <AdminBillingPage /> },
+  { path: "/wallet", element: <WalletPage /> },
   { path: "/admin/advanced", element: <AdvancedSettingsPage /> },
   { path: "/admin/security", element: <AdminSecurityPage /> },
   {

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from octop.api.deps import current_user, get_server, require_admin
@@ -16,6 +19,7 @@ from octop.infra.credits.billing import (
     cny_to_micro,
     ledger_page,
     list_pricing,
+    lookup_pricing,
     manual_adjust,
     upsert_pricing,
     wallet_summary,
@@ -23,6 +27,8 @@ from octop.infra.credits.billing import (
 from octop.infra.db.repos._base import now_ts
 from octop.infra.errors import ErrorCode, MossworkError
 from octop.infra.identity.phone_auth import normalize_phone
+from octop.infra.payments import mock_enabled, mock_secret, record_mock_channel_paid
+from octop.infra.payments.webhook import apply_webhook
 from octop.infra.promos.service import PromoService
 from octop.infra.users.identity import User
 from octop.infra.users.model_access import ModelAccess
@@ -51,7 +57,16 @@ class PricingBody(BaseModel):
     output_cny_per_1m: str = "0"
     cache_read_cny_per_1m: str | None = None
     cache_write_cny_per_1m: str | None = None
+    cost_input_cny_per_1m: str | None = None
+    cost_output_cny_per_1m: str | None = None
+    cost_cache_read_cny_per_1m: str | None = None
+    cost_cache_write_cny_per_1m: str | None = None
+    unit_price_cny: str | None = None
+    hold_cap_cny: str | None = None
     effective_from: int | None = None
+    effective_to: int | None = None
+    currency_note: str | None = None
+    override_reason: str | None = None
     enabled: bool = True
 
     @field_validator(
@@ -59,6 +74,12 @@ class PricingBody(BaseModel):
         "output_cny_per_1m",
         "cache_read_cny_per_1m",
         "cache_write_cny_per_1m",
+        "cost_input_cny_per_1m",
+        "cost_output_cny_per_1m",
+        "cost_cache_read_cny_per_1m",
+        "cost_cache_write_cny_per_1m",
+        "unit_price_cny",
+        "hold_cap_cny",
     )
     @classmethod
     def _prices_are_non_negative(cls, value: str | None) -> str | None:
@@ -87,6 +108,17 @@ class AdjustBody(BaseModel):
     delta_cny: str
     valid_days: int = 365
     reason: str = Field(min_length=1, max_length=500)
+    bucket: str | None = None
+    idempotency_key: str | None = None
+
+    @field_validator("delta_cny")
+    @classmethod
+    def _delta_is_decimal(cls, value: str) -> str:
+        try:
+            Decimal(value)
+        except InvalidOperation as exc:
+            raise ValueError("invalid amount") from exc
+        return value
 
     @model_validator(mode="after")
     def _target(self) -> AdjustBody:
@@ -131,7 +163,19 @@ async def ledger(
     user: User = Depends(current_user),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    if kind not in {"all", "redeem", "consume", "expire", "adjust"}:
+    if kind not in {
+        "all",
+        "redeem",
+        "consume",
+        "expire",
+        "adjust",
+        "topup",
+        "bonus",
+        "refund",
+        "debt",
+        "debt_repay",
+        "writeoff",
+    }:
         raise MossworkError(ErrorCode.FORBIDDEN, "unknown ledger kind", status=400)
     return ledger_page(server.services.db, user.id, page=page, page_size=page_size, kind=kind)
 
@@ -160,24 +204,41 @@ async def put_pricing(
     user: User = Depends(require_admin()),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    current = {item["model_ref"]: item for item in list_pricing(server.services.db)}
-    prior = current.get(body.model_ref)
-    cache_read = body.cache_read_cny_per_1m
-    cache_write = body.cache_write_cny_per_1m
-    if cache_read is None:
-        cache_read = str(prior["cache_read_cny_per_1m"]) if prior else "0"
-    if cache_write is None:
-        cache_write = str(prior["cache_write_cny_per_1m"]) if prior else "0"
+    cache_read_micro: int | None
+    cache_write_micro: int | None
+    with server.services.db.connect() as conn:
+        prior = lookup_pricing(conn, body.model_ref, now_ts())
+    if body.cache_read_cny_per_1m is None:
+        cache_read_micro = prior.cache_read_micro_cny_per_1m if prior else 0
+    else:
+        cache_read_micro = cny_to_micro(body.cache_read_cny_per_1m)
+    if body.cache_write_cny_per_1m is None:
+        cache_write_micro = prior.cache_write_micro_cny_per_1m if prior else 0
+    else:
+        cache_write_micro = cny_to_micro(body.cache_write_cny_per_1m)
+
+    def _optional_micro(raw: str | None) -> int | None:
+        return None if raw is None else cny_to_micro(raw)
+
     upsert_pricing(
         server.services.db,
         model_ref=body.model_ref,
         input_micro=cny_to_micro(body.input_cny_per_1m),
         output_micro=cny_to_micro(body.output_cny_per_1m),
-        cache_read_micro=cny_to_micro(cache_read),
-        cache_write_micro=cny_to_micro(cache_write),
+        cache_read_micro=cache_read_micro,
+        cache_write_micro=cache_write_micro,
         effective_from=body.effective_from if body.effective_from is not None else now_ts(),
         enabled=body.enabled,
         actor_id=user.id,
+        effective_to=body.effective_to,
+        cost_input_micro=_optional_micro(body.cost_input_cny_per_1m),
+        cost_output_micro=_optional_micro(body.cost_output_cny_per_1m),
+        cost_cache_read_micro=_optional_micro(body.cost_cache_read_cny_per_1m),
+        cost_cache_write_micro=_optional_micro(body.cost_cache_write_cny_per_1m),
+        unit_price_micro=_optional_micro(body.unit_price_cny),
+        hold_cap_micro=_optional_micro(body.hold_cap_cny),
+        currency_note=body.currency_note,
+        override_reason=body.override_reason,
     )
     return {"items": list_pricing(server.services.db)}
 
@@ -255,5 +316,181 @@ async def adjust(
         valid_days=body.valid_days,
         reason=body.reason,
         actor=user.username,
+        bucket=body.bucket,
+        idempotency_key=body.idempotency_key,
     )
     return applied
+
+
+class OnlineRechargeBody(BaseModel):
+    amount_cny: str
+    provider: str = "mock"
+    idempotency_key: str | None = None
+
+
+class CardRedeemBody(BaseModel):
+    card_no: str = Field(min_length=8, max_length=32)
+    pin: str = Field(min_length=8, max_length=32)
+    captcha_token: str | None = None
+
+
+class PreferenceBody(BaseModel):
+    low_balance_cny: str | None = None
+
+
+@router.post("/recharge-orders", summary="Start an online recharge")
+async def create_recharge(
+    body: OnlineRechargeBody,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, Any]:
+    from octop.infra.credits.recharge import RechargeService
+
+    key = idempotency_key or body.idempotency_key
+    if not key:
+        raise MossworkError(
+            ErrorCode.IDEMPOTENCY_CONFLICT, "idempotency key is required", status=400
+        )
+    return RechargeService(server.services.db).create_online(
+        user_id=user.id,
+        amount_micro=cny_to_micro(body.amount_cny),
+        provider=body.provider,
+        idempotency_key=key,
+    )
+
+
+@router.get("/recharge-orders", summary="List my recharge orders")
+async def my_recharge_orders(
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.recharge import RechargeService
+
+    return {"items": RechargeService(server.services.db).list_user_orders(user.id)}
+
+
+@router.get("/recharge-orders/{order_no}", summary="Read one recharge order")
+async def my_recharge_order(
+    order_no: str,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.recharge import RechargeService
+
+    return RechargeService(server.services.db).get_user_order(user.id, order_no, query=True)
+
+
+@router.post("/recharge-orders/{order_no}/mock-pay", summary="Confirm a mock-channel payment")
+async def mock_pay(
+    order_no: str,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.recharge import RechargeService
+
+    if not mock_enabled():
+        raise MossworkError(ErrorCode.FORBIDDEN, "mock payments are disabled", status=403)
+    service = RechargeService(server.services.db)
+    order = service.get_user_order(user.id, order_no)
+    record_mock_channel_paid(server.services.db, order_no)
+    secret = mock_secret(server.services.secret_repo)
+    body = json.dumps(
+        {
+            "event_id": f"mock-pay-{order_no}",
+            "order_no": order_no,
+            "amount_micro_cny": int(order["principal_micro_cny"]),
+            "currency": "CNY",
+            "paid": True,
+            "provider_txn_id": f"mock-{order_no}",
+        }
+    ).encode()
+    signature = hmac.new(secret, body, hashlib.sha256).hexdigest()
+    result = apply_webhook(
+        server.services.db,
+        "mock",
+        {"X-Mock-Signature": signature},
+        body,
+        secret=secret,
+    )
+    paid = RechargeService(server.services.db).get_user_order(user.id, order_no)
+    return {"webhook": result["result"], "status": paid["status"], "order_no": order_no}
+
+
+@router.post("/cards/redeem", summary="Redeem a prepaid card")
+async def redeem_card(
+    body: CardRedeemBody,
+    request: Request,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.api.common.client_ip import resolve_client_ip
+    from octop.infra.auth.turnstile import ensure_turnstile
+    from octop.infra.credits.cards import CardService, load_card_pepper
+
+    client_ip = resolve_client_ip(request)
+    await ensure_turnstile(body.captcha_token, client_ip)
+    return CardService(
+        server.services.db, pepper=load_card_pepper(server.services.secret_repo)
+    ).redeem(
+        user_id=user.id,
+        card_no=body.card_no,
+        pin=body.pin,
+        client_ip=client_ip,
+    )
+
+
+@router.get("/statements", summary="Monthly wallet statement")
+async def statements(
+    month: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.recharge import shanghai_month_bounds
+
+    start, end = shanghai_month_bounds(month)
+    page = ledger_page(
+        server.services.db, user.id, page=1, page_size=50, kind="all", start=start, end=end
+    )
+    return {"month": month, "user_id": user.id, "items": page["items"]}
+
+
+@router.put("/preferences", summary="Wallet notification preferences")
+async def preferences(
+    body: PreferenceBody,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.billing import lock_account
+
+    threshold = None if body.low_balance_cny is None else cny_to_micro(body.low_balance_cny)
+    with server.services.db.transaction() as conn:
+        lock_account(conn, user.id, now_ts(), server.services.db.dialect)
+        conn.execute(
+            "UPDATE credit_accounts SET low_balance_threshold_micro_cny = ?, updated_at = ? WHERE user_id = ?",
+            (threshold, now_ts(), user.id),
+        )
+    return {"low_balance_cny": body.low_balance_cny}
+
+
+class InvoiceBody(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    amount_cny: str
+    order_no: str | None = None
+
+
+@router.post("/invoices", summary="Request an invoice for paid balance")
+async def request_invoice(
+    body: InvoiceBody,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, str]:
+    from octop.infra.credits.recharge import RechargeService
+
+    return RechargeService(server.services.db).record_invoice(
+        user_id=user.id,
+        username=user.username,
+        title=body.title,
+        amount_cny=body.amount_cny,
+        order_no=body.order_no,
+    )

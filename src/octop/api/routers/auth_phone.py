@@ -22,6 +22,19 @@ from octop.infra.promos.service import PromoService
 router = APIRouter()
 _login_hits: dict[str, list[float]] = {}
 _login_lock = threading.Lock()
+_MAX_HIT_KEYS = 4096
+
+
+def _prune_hits(store: dict[str, list[float]], now: float, window: float) -> None:
+    stale = [key for key, stamps in store.items() if not stamps or now - stamps[-1] >= window]
+    for key in stale:
+        store.pop(key, None)
+    overflow = len(store) - _MAX_HIT_KEYS
+    if overflow <= 0:
+        return
+    oldest = sorted(store, key=lambda key: store[key][-1] if store[key] else 0)
+    for key in oldest[:overflow]:
+        store.pop(key, None)
 
 
 def reset_phone_login_limits() -> None:
@@ -40,6 +53,7 @@ def enforce_phone_login_limit(ip: str, phone: str) -> None:
         return
     now = time.time()
     with _login_lock:
+        _prune_hits(_login_hits, now, window)
         for key in (f"ip:{ip or 'unknown'}", f"phone:{phone}"):
             recent = [stamp for stamp in _login_hits.get(key, []) if now - stamp < window]
             if len(recent) >= limit:

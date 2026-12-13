@@ -96,7 +96,7 @@ def test_converging_migration_histories(tmp_path, monkeypatch, history):
     run_migrations(db)
     run_migrations(db)
     with db.connect() as conn:
-        assert conn.execute("SELECT version FROM _schema_version").fetchone()[0] == 41
+        assert conn.execute("SELECT version FROM _schema_version").fetchone()[0] == 45
         for table in (*TABLES, "execution_placements", "execution_node_capacity", "source_objects"):
             conn.execute(f"SELECT 1 FROM {table} LIMIT 1")
         if lineage == "main":

@@ -20,8 +20,6 @@ from octop.infra.company_runtime import (
     SNAPSHOT_PROTOCOL_HEADER,
 )
 from octop.infra.company_runtime.connector_broker import ConnectorBroker
-from octop.infra.credits.billing import settle_plugin_call
-from octop.infra.credits.guards import guard_company_capability
 from octop.infra.company_runtime.service import (
     CompanyRuntimeService,
     authenticate_company_device,
@@ -31,6 +29,13 @@ from octop.infra.company_runtime.service import (
 from octop.infra.company_runtime.skill_services import SkillRequest, call_task_service, task_grants
 from octop.infra.connectors.service import ConnectorService
 from octop.infra.credentials.broker import ScriptGrant, ServiceReply
+from octop.infra.credits.guards import guard_company_capability
+from octop.infra.credits.holds import (
+    assert_video_units,
+    begin_plugin_hold,
+    release_hold,
+    settle_hold,
+)
 from octop.infra.db.repos.company_runtime import RuntimeConflict
 from octop.infra.error_diagnostics import log_exception
 from octop.infra.utils.asyncio import offload
@@ -539,9 +544,18 @@ async def generate_video(
 ) -> Any:
     from octop.infra.company_runtime.media import generate
 
-    await guard_company_capability(svc, "image")
-    result = await generate(svc, task_id, body.model_dump(), kind="video")
-    await offload(settle_plugin_call, svc.services.db, user_id=svc.owner, plugin="image")
+    await guard_company_capability(svc, "video")
+    seconds = assert_video_units(body.duration if hasattr(body, "duration") else None)
+    hold_id = await offload(begin_plugin_hold, svc.services.db, svc.owner, "video", seconds)
+    try:
+        result = await generate(svc, task_id, body.model_dump(), kind="video")
+    except Exception:
+        if hold_id is not None:
+            await offload(release_hold, svc.services.db, hold_id)
+        raise
+    if hold_id is not None:
+        actual = int(result.get("duration") or seconds) if isinstance(result, dict) else seconds
+        await offload(settle_hold, svc.services.db, hold_id, {"units": actual})
     return result
 
 
@@ -556,8 +570,15 @@ async def generate_image(
     from octop.infra.company_runtime.media import generate
 
     await guard_company_capability(svc, "image")
-    result = await generate(svc, task_id, body.model_dump())
-    await offload(settle_plugin_call, svc.services.db, user_id=svc.owner, plugin="image")
+    hold_id = await offload(begin_plugin_hold, svc.services.db, svc.owner, "image", 1)
+    try:
+        result = await generate(svc, task_id, body.model_dump())
+    except Exception:
+        if hold_id is not None:
+            await offload(release_hold, svc.services.db, hold_id)
+        raise
+    if hold_id is not None:
+        await offload(settle_hold, svc.services.db, hold_id, {"units": 1})
     return result
 
 

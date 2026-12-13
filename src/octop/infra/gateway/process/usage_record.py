@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from octop.infra.credits.billing import settle_usage
+from octop.infra.credits.holds import record_legacy_failure, settle_turn
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +266,7 @@ def record_turn_usage(
     thread_id: str,
     usage: dict[str, Any],
     source: str = "chat",
+    turn_key: str | None = None,
 ) -> None:
     """Append one cache-aware turn row without allowing bad data to break chat."""
     normalized = normalize_usage(usage)
@@ -291,17 +293,35 @@ def record_turn_usage(
     if db is None or usage_id is None:
         return
     try:
-        settle_usage(
+        if turn_key:
+            settle_turn(
+                db,
+                usage_log_id=int(usage_id),
+                user_id=user_id,
+                model_ref=model,
+                usage=normalized,
+                turn_key=turn_key,
+            )
+        else:
+            settle_usage(
+                db,
+                usage_log_id=int(usage_id),
+                user_id=user_id,
+                model_ref=model,
+                uncached_input_tokens=normalized["uncached_input_tokens"],
+                cache_read_tokens=normalized["cache_read_tokens"],
+                cache_write_tokens=normalized["cache_write_tokens"],
+                output_tokens=normalized["output_tokens"],
+            )
+    except Exception as exc:
+        record_legacy_failure(
             db,
             usage_log_id=int(usage_id),
             user_id=user_id,
             model_ref=model,
-            uncached_input_tokens=normalized["uncached_input_tokens"],
-            cache_read_tokens=normalized["cache_read_tokens"],
-            cache_write_tokens=normalized["cache_write_tokens"],
-            output_tokens=normalized["output_tokens"],
+            usage=normalized,
+            error=str(exc),
         )
-    except Exception:
         logger.error(
             "credit settlement failed user_id=%s usage_log_id=%s model=%s",
             user_id,

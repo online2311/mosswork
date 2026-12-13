@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from types import SimpleNamespace
@@ -1544,9 +1545,15 @@ class GlobalProcessor:
 
         from octop.infra.browser.control import resume_user_browser  # noqa: PLC0415
 
-        request.setdefault("configurable", {})[
-            "mosswork_browser_epoch"
-        ] = await resume_user_browser(
+        turn_key = f"{thread_id}:{uuid.uuid4().hex}"
+        configurable = request.setdefault("configurable", {})
+        configurable["turn_key"] = turn_key
+        turn_keys = getattr(self, "_turn_keys", None)
+        if turn_keys is None:
+            self._turn_keys = {}
+            turn_keys = self._turn_keys
+        turn_keys[thread_id] = turn_key
+        configurable["mosswork_browser_epoch"] = await resume_user_browser(
             user_id, self._agent_manager.paths.root, meta.get("_browser_control_epoch")
         )
         if mcp_servers:
@@ -1786,15 +1793,21 @@ class GlobalProcessor:
         thread_id: str,
         usage: dict[str, Any] | None,
     ) -> None:
-        if self._usage_repo is None or not usage:
-            return
-        record_turn_usage(
-            self._usage_repo,
-            agent_id=agent_id,
-            user_id=user_id,
-            thread_id=thread_id,
-            usage=usage,
-        )
+        turn_keys = getattr(self, "_turn_keys", {})
+        try:
+            if self._usage_repo is None or not usage:
+                return
+            record_turn_usage(
+                self._usage_repo,
+                agent_id=agent_id,
+                user_id=user_id,
+                thread_id=thread_id,
+                usage=usage,
+                turn_key=turn_keys.get(thread_id) if isinstance(turn_keys, dict) else None,
+            )
+        finally:
+            if isinstance(turn_keys, dict):
+                turn_keys.pop(thread_id, None)
 
     async def _persist_incomplete_turn(
         self,

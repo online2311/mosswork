@@ -40,6 +40,7 @@ _JWT_EXEMPT_PREFIXES = (
     "/api/i18n/",
     "/api/connectors/oauth/callback",
     "/api/internal/mcp/",
+    "/api/payments/webhooks/",
 )
 _JWT_EXEMPT_EXACT = (
     "/api/identity/status",

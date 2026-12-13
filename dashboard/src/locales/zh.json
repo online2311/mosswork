@@ -442,7 +442,27 @@
     "DIRECT_CODE_REDEEM_DISABLED": "当前不允许用手输券码直接核销未领取的卡，请先在活动页领取。",
     "CREDIT_ADJUST_ZERO": "调账金额不能为 0。",
     "CREDIT_ADJUST_VALID_DAYS": "有效天数必须为正整数。",
-    "ROLE_IMMUTABLE": "内置角色不可修改。"
+    "ROLE_IMMUTABLE": "内置角色不可修改。",
+    "CREDIT_ACCOUNT_FROZEN": "钱包已冻结，不能继续消费。",
+    "CREDIT_HOLD_INSUFFICIENT": "可用余额低于本次请求需要预占的金额。",
+    "CREDIT_DAILY_CAP_REACHED": "已达到每日消费上限。",
+    "CREDIT_MONTHLY_CAP_REACHED": "已达到每月消费上限。",
+    "RECHARGE_STATE_INVALID": "充值单不能进入该状态。",
+    "REFUND_EXCEEDS_REFUNDABLE": "退款金额超过可退本金。",
+    "IDEMPOTENCY_CONFLICT": "该幂等键已用于不同的参数。",
+    "PAYMENT_REF_DUPLICATE": "该收款流水号已被使用。",
+    "APPROVAL_REQUIRED": "该金额需要另一位管理员复核。",
+    "PRICING_BELOW_COST": "售价低于成本。填写覆盖原因后才能保存。",
+    "PRICING_VERSION_LOCKED": "该价格版本已被账本引用，不能修改。",
+    "CARD_REDEEM_FAILED": "卡号或卡密无法兑换。",
+    "CARD_REDEEM_RATE_LIMITED": "充值卡兑换尝试过多，请稍后再试。",
+    "CARD_STATE_INVALID": "该充值卡不能进入该状态。",
+    "PAYMENT_SIGNATURE_INVALID": "支付通知验签失败。",
+    "PAYMENT_AMOUNT_MISMATCH": "支付通知与订单不一致。",
+    "SETTLEMENT_USAGE_MISSING": "该预占没有可结算用量。请提供真实用量或走人工核销。",
+    "RECHARGE_ORDER_EXPIRED": "该充值单已关闭。",
+    "RECHARGE_LIMIT_EXCEEDED": "充值金额超过配置上限。",
+    "ADJUST_BUCKET_FORBIDDEN": "人工调账不能记入实付本金，请走充值单。"
   },
   "nav": {
     "chat": "任务",
@@ -501,6 +521,8 @@
     "knowledgeBases": "知识库",
     "adminPlugins": "插件",
     "adminPromos": "活动额度",
+    "adminBilling": "钱包与财务",
+    "wallet": "钱包",
     "skillPackages": "技能包",
     "remoteAndroid": "远程手机",
     "records": "任务",
@@ -6775,6 +6797,18 @@
     },
     "menuHint": "↑↓ 选择 · Enter 确认 · Esc 关闭"
   },
+  "billingAdmin": {
+    "tabs": {
+      "wallets": "钱包",
+      "orders": "充值单",
+      "cards": "充值卡",
+      "holds": "未结算",
+      "pricing": "计价",
+      "reconcile": "对账"
+    },
+    "pricingHint": "这里维护对话和插件的售价、成本、缓存读写价和预占上限，按实际调用结算。活动额度里的「模型计价」只决定礼卡能用于哪些模型，不改这里的单价。",
+    "reconcileHint": "这里是钱包三口径：paid / bonus / promo / comp 分桶、欠款侧和全局守恒。活动额度里的「对账看板」只统计某一活动的礼卡发放与核销，两边口径不同，不要混用。"
+  },
   "pageShell": {
     "experts": {
       "title": "专家",
@@ -6871,6 +6905,14 @@
     "adminPromos": {
       "title": "活动与额度",
       "subtitle": "管理礼卡活动、对账、模型计价和短信"
+    },
+    "wallet": {
+      "title": "钱包",
+      "subtitle": "查看余额、在线充值、兑换充值卡和月账单"
+    },
+    "adminBilling": {
+      "title": "钱包与财务",
+      "subtitle": "管理用户钱包、充值单、充值卡和模型售价。活动礼卡的发放与核销仍在「活动额度」"
     },
     "adminUpdates": {
       "title": "应用更新",

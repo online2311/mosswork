@@ -33,6 +33,19 @@ admin_router = APIRouter()
 
 _hits: dict[str, list[float]] = {}
 _hits_lock = threading.Lock()
+_MAX_HIT_KEYS = 4096
+
+
+def _prune_hits(store: dict[str, list[float]], now: float, window: float) -> None:
+    stale = [key for key, stamps in store.items() if not stamps or now - stamps[-1] >= window]
+    for key in stale:
+        store.pop(key, None)
+    overflow = len(store) - _MAX_HIT_KEYS
+    if overflow <= 0:
+        return
+    oldest = sorted(store, key=lambda key: store[key][-1] if store[key] else 0)
+    for key in oldest[:overflow]:
+        store.pop(key, None)
 
 
 def _no_referrer(response: Response) -> None:
@@ -50,6 +63,7 @@ def _burst(ip: str) -> None:
         return
     now = time.time()
     with _hits_lock:
+        _prune_hits(_hits, now, 60)
         recent = [stamp for stamp in _hits.get(ip, []) if now - stamp < 60]
         if len(recent) >= limit:
             raise MossworkError(ErrorCode.SMS_RATE_LIMITED, "too many requests", status=429)

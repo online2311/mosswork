@@ -3,19 +3,39 @@
 from __future__ import annotations
 
 import io
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from openpyxl import Workbook
 
 from octop.infra.credits.billing import format_cny
+from octop.infra.credits.cards import card_revenue_summary
 from octop.infra.db.pool import DatabasePool
 from octop.infra.errors import ErrorCode, MossworkError
+
+
+@contextmanager
+def _snapshot(db: DatabasePool) -> Iterator[Any]:
+    """Read ledger and grants in one snapshot. PostgreSQL uses REPEATABLE READ READ ONLY."""
+    with db.transaction() as conn:
+        if db.dialect == "postgresql":
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        yield conn
+
+
+def _sum(conn: Any, sql: str, params: list[Any]) -> int:
+    row = conn.execute(sql, params).fetchone()
+    if row is None:
+        return 0
+    value = row["total"] if "total" in row else row[0]
+    return 0 if value is None else int(value)
 
 
 def build_reconciliation_xlsx(
     db: DatabasePool, *, campaign_id: int | None, start: int | None, end: int | None
 ) -> bytes:
-    with db.connect() as conn:
+    with _snapshot(db) as conn:
         campaign = None
         if campaign_id is not None:
             campaign = conn.execute(
@@ -31,18 +51,43 @@ def build_reconciliation_xlsx(
             grant_params.append(campaign_id)
         history_where = grants_where
         history_params = list(grant_params)
-        history = conn.execute(
-            f"SELECT delta_micro_cny FROM credit_ledger WHERE {history_where}",
+        delta = _sum(
+            conn,
+            f"SELECT COALESCE(SUM(delta_micro_cny), 0) AS total FROM credit_ledger WHERE {history_where}",
             history_params,
-        ).fetchall()
-        ledger = conn.execute(
-            f"SELECT * FROM credit_ledger WHERE {ledger_where} ORDER BY created_at, id",
+        )
+        window_delta = _sum(
+            conn,
+            f"SELECT COALESCE(SUM(delta_micro_cny), 0) AS total FROM credit_ledger WHERE {ledger_where}",
             params,
-        ).fetchall()
-        grants = conn.execute(
-            f"SELECT * FROM credit_grants WHERE {grants_where} ORDER BY user_id, id",
+        )
+        remaining = _sum(
+            conn,
+            "SELECT COALESCE(SUM(remaining_micro_cny), 0) AS total "
+            f"FROM credit_grants WHERE {grants_where} AND expired_at IS NULL",
             grant_params,
-        ).fetchall()
+        )
+        issued = _sum(
+            conn,
+            f"SELECT COALESCE(SUM(initial_micro_cny), 0) AS total FROM credit_grants WHERE {grants_where}",
+            grant_params,
+        )
+        debt = 0
+        if campaign_id is None:
+            debt = _sum(
+                conn, "SELECT COALESCE(SUM(debt_micro_cny), 0) AS total FROM credit_accounts", []
+            )
+        ledger: list[Any] = []
+        offset = 0
+        while True:
+            page = conn.execute(
+                f"SELECT * FROM credit_ledger WHERE {ledger_where} ORDER BY created_at, id LIMIT 500 OFFSET ?",
+                (*params, offset),
+            ).fetchall()
+            if not page:
+                break
+            ledger.extend(page)
+            offset += 500
         by_model = conn.execute(
             f"""
             SELECT COALESCE(model_ref, '') AS model_ref,
@@ -65,9 +110,7 @@ def build_reconciliation_xlsx(
             """,
             grant_params,
         ).fetchall()
-    delta = sum(int(row["delta_micro_cny"]) for row in history)
-    window_delta = sum(int(row["delta_micro_cny"]) for row in ledger)
-    remaining = sum(int(row["remaining_micro_cny"]) for row in grants if row["expired_at"] is None)
+    error = delta - remaining + (debt if campaign_id is None else 0)
     # Conservation uses the full campaign history. start/end only filter the
     # model and raw-ledger sheets.
     book = Workbook()
@@ -79,10 +122,8 @@ def build_reconciliation_xlsx(
     overview.append(["ledger_delta_micro_cny", delta])
     overview.append(["active_remaining_micro_cny", remaining])
     overview.append(["window_delta_micro_cny", window_delta])
-    overview.append(["conservation_error_micro_cny", delta - remaining])
-    overview.append(
-        ["issued_cny", format_cny(sum(int(row["initial_micro_cny"]) for row in grants))]
-    )
+    overview.append(["conservation_error_micro_cny", error])
+    overview.append(["issued_cny", format_cny(issued)])
     overview.append(["remaining_cny", format_cny(remaining)])
     sms = _sms_delivery(db)
     overview.append(["sms_ok", sms["sms_ok"]])
@@ -150,7 +191,7 @@ def reconciliation_overview(
     Conservation uses the full campaign history. ``start`` / ``end`` filter only
     the windowed ledger preview, matching the workbook sheets.
     """
-    with db.connect() as conn:
+    with _snapshot(db) as conn:
         campaign = None
         if campaign_id is not None:
             campaign = conn.execute(
@@ -164,10 +205,58 @@ def reconciliation_overview(
         if campaign_id is not None:
             grants_where = "campaign_id = ?"
             grant_params.append(campaign_id)
-        history = conn.execute(
-            f"SELECT delta_micro_cny, kind FROM credit_ledger WHERE {grants_where}",
+        delta = _sum(
+            conn,
+            f"SELECT COALESCE(SUM(delta_micro_cny), 0) AS total FROM credit_ledger WHERE {grants_where}",
             grant_params,
-        ).fetchall()
+        )
+        consumed = _sum(
+            conn,
+            "SELECT COALESCE(SUM(-delta_micro_cny), 0) AS total FROM credit_ledger "
+            f"WHERE {grants_where} AND kind = 'consume' AND delta_micro_cny < 0",
+            grant_params,
+        )
+        remaining = _sum(
+            conn,
+            "SELECT COALESCE(SUM(remaining_micro_cny), 0) AS total FROM credit_grants "
+            f"WHERE {grants_where} AND expired_at IS NULL",
+            grant_params,
+        )
+        issued_micro = _sum(
+            conn,
+            f"SELECT COALESCE(SUM(initial_micro_cny), 0) AS total FROM credit_grants WHERE {grants_where}",
+            grant_params,
+        )
+        debt = 0
+        if campaign_id is None:
+            debt = _sum(
+                conn, "SELECT COALESCE(SUM(debt_micro_cny), 0) AS total FROM credit_accounts", []
+            )
+        buckets: dict[str, dict[str, int]] = {}
+        for name in ("paid", "bonus", "promo", "comp"):
+            bucket_ledger = _sum(
+                conn,
+                "SELECT COALESCE(SUM(delta_micro_cny), 0) AS total FROM credit_ledger "
+                f"WHERE {grants_where} AND bucket = ?",
+                [*grant_params, name],
+            )
+            bucket_remaining = _sum(
+                conn,
+                "SELECT COALESCE(SUM(remaining_micro_cny), 0) AS total FROM credit_grants "
+                f"WHERE {grants_where} AND expired_at IS NULL AND bucket = ?",
+                [*grant_params, name],
+            )
+            buckets[name] = {
+                "ledger_micro_cny": bucket_ledger,
+                "remaining_micro_cny": bucket_remaining,
+                "error_micro_cny": bucket_ledger - bucket_remaining,
+            }
+        debt_side = _sum(
+            conn,
+            "SELECT COALESCE(SUM(delta_micro_cny), 0) AS total FROM credit_ledger "
+            f"WHERE {grants_where} AND grant_id IS NULL",
+            grant_params,
+        )
         ledger = conn.execute(
             f"""
             SELECT id, user_id, kind, delta_micro_cny, model_ref, created_at
@@ -183,11 +272,6 @@ def reconciliation_overview(
             f"FROM credit_ledger WHERE {ledger_where}",
             params,
         ).fetchone()
-        grants = conn.execute(
-            "SELECT initial_micro_cny, remaining_micro_cny, expired_at "
-            f"FROM credit_grants WHERE {grants_where}",
-            grant_params,
-        ).fetchall()
         voucher_sql = "SELECT status, COUNT(*) AS n FROM promo_vouchers"
         voucher_params: list[Any] = []
         if campaign_id is not None:
@@ -197,15 +281,9 @@ def reconciliation_overview(
     counts = dict.fromkeys(("unclaimed", "claimed", "redeemed", "expired", "revoked"), 0)
     for row in voucher_rows:
         counts[str(row["status"])] = int(row["n"])
-    delta = sum(int(row["delta_micro_cny"]) for row in history)
-    consumed = sum(
-        -int(row["delta_micro_cny"])
-        for row in history
-        if str(row["kind"]) == "consume" and int(row["delta_micro_cny"]) < 0
-    )
-    remaining = sum(int(row["remaining_micro_cny"]) for row in grants if row["expired_at"] is None)
     issued = sum(counts.values())
-    error = delta - remaining
+    error = delta - remaining + (debt if campaign_id is None else 0)
+    cards = card_revenue_summary(db) if campaign_id is None else {}
     return {
         "campaign_id": campaign_id,
         "campaign_slug": "" if campaign is None else str(campaign["slug"]),
@@ -214,7 +292,12 @@ def reconciliation_overview(
         "window_delta_micro_cny": 0 if window_row is None else int(window_row["total"]),
         "conservation_error_micro_cny": error,
         "conservation_ok": error == 0,
-        "issued_cny": format_cny(sum(int(row["initial_micro_cny"]) for row in grants)),
+        "buckets": buckets,
+        "debt_side_delta_micro_cny": debt_side,
+        "debt_accounts_micro_cny": debt,
+        "debt_side_error_micro_cny": debt_side + debt,
+        "global_conservation_error_micro_cny": error,
+        "issued_cny": format_cny(issued_micro),
         "remaining_cny": format_cny(remaining),
         "consumed_cny": format_cny(consumed),
         "issued_count": issued,
@@ -223,6 +306,7 @@ def reconciliation_overview(
         "expired_count": counts["expired"],
         "revoked_count": counts["revoked"],
         "unclaimed_count": counts["unclaimed"],
+        "card_revenue": cards,
         **_sms_delivery(db),
         "ledger": [
             {
@@ -236,6 +320,30 @@ def reconciliation_overview(
             for row in ledger
         ],
     }
+
+
+def reconciliation_csv(db: DatabasePool) -> bytes:
+    """Three-way conservation rows in the same columns as the workbook overview."""
+    report = reconciliation_overview(db, campaign_id=None, start=None, end=None, ledger_limit=1)
+    lines = ["scope,ledger_micro_cny,remaining_micro_cny,error_micro_cny,conservation_ok"]
+    buckets = report["buckets"]
+    for name in ("paid", "bonus", "promo", "comp"):
+        row = buckets[name]
+        lines.append(
+            f"{name},{row['ledger_micro_cny']},{row['remaining_micro_cny']},{row['error_micro_cny']},"
+            f"{row['error_micro_cny'] == 0}"
+        )
+    lines.append(
+        "debt_side,"
+        f"{report['debt_side_delta_micro_cny']},{report['debt_accounts_micro_cny']},"
+        f"{report['debt_side_error_micro_cny']},{report['debt_side_error_micro_cny'] == 0}"
+    )
+    lines.append(
+        "global,"
+        f"{report['ledger_delta_micro_cny']},{report['active_remaining_micro_cny']},"
+        f"{report['global_conservation_error_micro_cny']},{report['conservation_ok']}"
+    )
+    return ("\n".join(lines) + "\n").encode()
 
 
 def reconciliation_filename(slug: str | None, day: str) -> str:

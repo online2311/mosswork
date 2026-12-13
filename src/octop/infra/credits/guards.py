@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import uuid
 from typing import Any
 
 from octop.infra.agents.settings.tool_catalog import BUILTIN_TOOL_CATALOG
@@ -13,7 +14,10 @@ from octop.infra.credits.billing import (
     assert_credit_precheck,
     credit_billing_enabled,
     lookup_pricing,
+    min_balance_micro,
+    plugin_unit_micro,
 )
+from octop.infra.credits.holds import place_hold, quote_model_hold
 from octop.infra.db.pool import DatabasePool
 from octop.infra.db.repos._base import now_ts
 from octop.infra.errors import ErrorCode, MossworkError
@@ -74,12 +78,32 @@ _PLUGIN_TOOLS = {
     "web_search": "web_search",
     "company_web_search": "web_search",
     "generate_image": "image",
-    "generate_video": "image",
-    "text_to_speech": "voice",
-    "speech_to_text": "voice",
-    "synthesize": "voice",
-    "transcribe": "voice",
+    "generate_video": "video",
+    "text_to_speech": "tts",
+    "speech_to_text": "asr",
+    "synthesize": "tts",
+    "transcribe": "asr",
 }
+_EVENT_ALLOWED_PREFIXES = (
+    "/api/credits",
+    "/api/public/events",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/api/auth/me",
+    "/api/auth/refresh",
+    "/api/auth/change-password",
+    "/api/auth/captcha",
+    "/api/auth/phone",
+    "/api/i18n",
+    "/api/health",
+    "/api/settings/timezone",
+    "/api/users/me",
+    "/api/uploads",
+    "/api/preferences",
+    "/api/slash",
+    "/api/executions",
+    "/api/company-runtime",
+)
 _DENIED_PREFIXES = (
     "/api/admin",
     "/api/im",
@@ -117,15 +141,21 @@ def is_external_event_user(conn: Any, user_id: int) -> bool:
 
 
 def external_event_http_denied(role: str, path: str, method: str = "GET") -> bool:
+    """Allow chat, event claim, and the user wallet. Deny admin and other control routes."""
     if role != EXTERNAL_EVENT_ROLE:
         return False
-    if "/terminal" in path:
+    normalized = path.split("?", 1)[0]
+    if normalized.startswith("/api/admin") or "/terminal" in normalized:
         return True
-    if path.rstrip("/") == "/api/agents":
+    if normalized.rstrip("/") == "/api/agents":
         return method.upper() not in {"GET", "HEAD"}
-    if path.startswith("/api/agents/"):
-        return "/chat" not in path and "/threads" not in path
-    return any(path.startswith(prefix) for prefix in _DENIED_PREFIXES)
+    if normalized.startswith("/api/agents/"):
+        return "/chat" not in normalized and "/threads" not in normalized
+    if any(normalized.startswith(prefix) for prefix in _EVENT_ALLOWED_PREFIXES):
+        return False
+    if any(normalized.startswith(prefix) for prefix in _DENIED_PREFIXES):
+        return True
+    return True
 
 
 def _tool_names(tools: Any) -> list[str]:
@@ -228,9 +258,15 @@ def assert_server_tools(db: DatabasePool, user_id: int, tools: Any) -> None:
 
 
 def plugin_is_open(conn: Any, plugin: str, now: int) -> bool:
-    ref = plugin if plugin.startswith(PLUGIN_PREFIX) else f"{PLUGIN_PREFIX}{plugin}"
-    pricing = lookup_pricing(conn, ref, now)
-    return pricing is not None and pricing.input_micro_cny_per_1m > 0
+    names = [plugin]
+    if plugin in {"asr", "tts", "voice"}:
+        names = ["asr", "tts", "voice"]
+    for name in names:
+        ref = name if str(name).startswith(PLUGIN_PREFIX) else f"{PLUGIN_PREFIX}{name}"
+        pricing = lookup_pricing(conn, ref, now)
+        if pricing is not None and plugin_unit_micro(pricing) > 0:
+            return True
+    return False
 
 
 def assert_plugin_allowed(db: DatabasePool, user_id: int, plugin: str) -> None:
@@ -258,7 +294,7 @@ def assert_runtime_capability(db: DatabasePool, user_id: int, capability: str) -
                 details={"reason": "server_tool_denied", "capability": capability},
             )
         return
-    if capability in {"web_search", "image", "voice"}:
+    if capability in {"web_search", "image", "video", "voice", "asr", "tts"}:
         assert_plugin_allowed(db, user_id, capability)
 
 
@@ -289,15 +325,39 @@ def reset_streams() -> None:
         _slot_counts.clear()
 
 
-def begin_billed_stream(db: DatabasePool, user_id: int, model_ref: str | None) -> bool:
-    """Take one stream slot when credit billing is on. Caller must release it."""
+def begin_billed_stream(
+    db: DatabasePool,
+    user_id: int,
+    model_ref: str | None,
+    turn_key: str | None = None,
+    *,
+    prompt_tokens: int = 0,
+    max_output_tokens: int = 0,
+    request_id: str | None = None,
+) -> int | None:
+    """Reserve one model call. Returns the hold id, or None when billing is off."""
     with db.connect() as conn:
         enabled = credit_billing_enabled(conn, user_id)
+        pricing = lookup_pricing(conn, model_ref, now_ts()) if model_ref else None
     if not enabled:
-        return False
+        return None
     assert_credit_precheck(db, user_id, model_ref=model_ref)
-    acquire_stream(user_id)
-    return True
+    amount = min_balance_micro()
+    pricing_id = None
+    if pricing is not None:
+        amount = quote_model_hold(pricing, prompt_tokens, max_output_tokens)
+        pricing_id = pricing.id
+    return place_hold(
+        db,
+        user_id=user_id,
+        request_id=request_id or uuid.uuid4().hex,
+        kind="model",
+        model_ref=model_ref or "unknown",
+        amount=amount,
+        turn_key=turn_key,
+        pricing_id=pricing_id,
+        max_slots=max_concurrent_streams(),
+    )
 
 
 async def guard_company_capability(svc: Any, capability: str) -> None:

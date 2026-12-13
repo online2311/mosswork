@@ -182,7 +182,7 @@ async def test_pg_object_quota_is_atomic_and_replay_preserves_usage(cluster, mon
         conn.execute("UPDATE _schema_version SET version=37")
     run_migrations(db)
     with db.connect() as conn:
-        assert conn.execute("SELECT version FROM _schema_version").fetchone()[0] == 41
+        assert conn.execute("SELECT version FROM _schema_version").fetchone()[0] == 45
         budget = conn.execute("SELECT used_bytes,object_count FROM source_object_budget").fetchone()
         assert (budget[0], budget[1]) == (5, 2)
         assert conn.execute("SELECT count(*) FROM source_objects").fetchone()[0] == 2
