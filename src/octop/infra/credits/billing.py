@@ -1230,6 +1230,12 @@ def wallet_summary(db: DatabasePool, user_id: int, now: int | None = None) -> di
             (user_id,),
         ).fetchall()
         buckets = _bucket_totals(conn, user_id)
+        threshold = conn.execute(
+            "SELECT low_balance_threshold_micro_cny FROM credit_accounts WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        raw_threshold = None if threshold is None else threshold["low_balance_threshold_micro_cny"]
+        low_balance_alert = raw_threshold is not None and available < int(raw_threshold)
     return {
         "billing_enabled": enabled,
         "available_micro_cny": available,
@@ -1238,6 +1244,7 @@ def wallet_summary(db: DatabasePool, user_id: int, now: int | None = None) -> di
         "reserved_micro_cny": reserved,
         "debt_micro_cny": debt,
         "account_status": status,
+        "low_balance_alert": low_balance_alert,
         "buckets": buckets,
         "total_granted_cny": format_cny(int(granted["total"])),
         "total_consumed_cny": format_cny(int(consumed["total"])),
@@ -1439,6 +1446,27 @@ def list_pricing(db: DatabasePool) -> list[dict[str, Any]]:
             "locked_at": _cell(row, "locked_at"),
             "currency_note": _cell(row, "currency_note"),
             "version_note": _cell(row, "version_note"),
+            "cost_input_cny_per_1m": format_cny(
+                int(_cell(row, "cost_input_micro_cny_per_1m") or 0)
+            ),
+            "cost_output_cny_per_1m": format_cny(
+                int(_cell(row, "cost_output_micro_cny_per_1m") or 0)
+            ),
+            "unit_price_cny": (
+                None
+                if _cell(row, "unit_price_micro_cny") is None
+                else format_cny(int(_cell(row, "unit_price_micro_cny")))
+            ),
+            "cost_unit_price_cny": (
+                None
+                if _cell(row, "cost_unit_price_micro_cny") is None
+                else format_cny(int(_cell(row, "cost_unit_price_micro_cny")))
+            ),
+            "hold_cap_cny": (
+                None
+                if _cell(row, "hold_cap_micro_cny") is None
+                else format_cny(int(_cell(row, "hold_cap_micro_cny")))
+            ),
         }
         for row in rows
     ]

@@ -3,8 +3,11 @@ import {
   Button,
   Card,
   Checkbox,
+  Descriptions,
   Form,
   Input,
+  Modal,
+  Popconfirm,
   Table,
   Tabs,
   Typography,
@@ -13,6 +16,8 @@ import { getApiUrl } from "../../../api/config";
 import { getAuthToken, request } from "../../../api/request";
 import { apiErrorMessage } from "../../../utils/apiError";
 import { message } from "../../../utils/antdMessage";
+import { useServerTimezone } from "../../../hooks/useServerTimezone";
+import { formatServerDateTime } from "../../../utils/formatMessageTime";
 
 type WalletHit = {
   user_id: number;
@@ -20,30 +25,128 @@ type WalletHit = {
   phone_masked: string | null;
 };
 
+type WalletDetail = {
+  summary?: {
+    available_cny?: string;
+    reserved_micro_cny?: number;
+    debt_micro_cny?: number;
+    account_status?: string;
+    low_balance_alert?: boolean;
+    buckets?: { bucket: string; remaining_cny: string }[];
+  };
+  recharge_orders?: {
+    order_no: string;
+    status: string;
+    principal_cny: string;
+  }[];
+};
+
+type PriceRow = {
+  id: number;
+  model_ref: string;
+  input_cny_per_1m: string;
+  output_cny_per_1m: string;
+  cost_input_cny_per_1m?: string;
+  cost_output_cny_per_1m?: string;
+  hold_cap_cny?: string | null;
+  unit_price_cny?: string | null;
+  cost_unit_price_cny?: string | null;
+  enabled: boolean;
+  effective_from: number;
+};
+
+type ReconcileBucket = {
+  ledger_micro_cny: number;
+  remaining_micro_cny: number;
+  error_micro_cny: number;
+};
+
+type ReconcileReport = {
+  conservation_ok?: boolean;
+  conservation_error_micro_cny?: number;
+  ledger_delta_micro_cny?: number;
+  active_remaining_micro_cny?: number;
+  debt_side_delta_micro_cny?: number;
+  debt_accounts_micro_cny?: number;
+  debt_side_error_micro_cny?: number;
+  global_conservation_error_micro_cny?: number;
+  buckets?: Record<string, ReconcileBucket>;
+};
+
 export default function AdminBillingPage() {
   const [wallets, setWallets] = useState<WalletHit[]>([]);
   const [selectedUser, setSelectedUser] = useState<number | null>(null);
-  const [walletDetail, setWalletDetail] = useState<unknown>(null);
+  const [walletDetail, setWalletDetail] = useState<WalletDetail | null>(null);
   const [orders, setOrders] = useState<Record<string, unknown>[]>([]);
   const [cards, setCards] = useState<Record<string, unknown>[]>([]);
   const [holds, setHolds] = useState<Record<string, unknown>[]>([]);
   const [exportedPins, setExportedPins] = useState<string>("");
-  const [reconcile, setReconcile] = useState<unknown>(null);
+  const [reconcile, setReconcile] = useState<ReconcileReport | null>(null);
   const [refunds, setRefunds] = useState<Record<string, unknown>[]>([]);
   const [approvals, setApprovals] = useState<Record<string, unknown>[]>([]);
+  const [prices, setPrices] = useState<PriceRow[]>([]);
+  const [pricingForm] = Form.useForm();
+  const [payoutTarget, setPayoutTarget] = useState<string | null>(null);
+  const [payoutRef, setPayoutRef] = useState("");
+  const [rejectTarget, setRejectTarget] = useState<string | null>(null);
+  const [rejectReason, setRejectReason] = useState("");
+  const timeZone = useServerTimezone();
 
-  useEffect(() => {
+  function loadOrders() {
+    void Promise.all([
+      request<{ items: Record<string, unknown>[] }>("/admin/recharge-orders"),
+      request<{ items: Record<string, unknown>[] }>("/admin/refunds"),
+      request<{ items: Record<string, unknown>[] }>("/admin/approvals"),
+    ])
+      .then(([orderPage, refundPage, approvalPage]) => {
+        setOrders(orderPage.items);
+        setRefunds(refundPage.items);
+        setApprovals(approvalPage.items);
+      })
+      .catch((exc: unknown) => message.error(apiErrorMessage(exc, "加载失败")));
+  }
+
+  function loadCards() {
+    void request<{ items: Record<string, unknown>[] }>("/admin/cards?q=")
+      .then((payload) => setCards(payload.items))
+      .catch(() => setCards([]));
+  }
+
+  function loadHolds() {
     void request<{ items: Record<string, unknown>[] }>(
       "/admin/finance/unsettled-usage",
     )
       .then((payload) => setHolds(payload.items))
       .catch(() => setHolds([]));
+  }
+
+  function loadPrices() {
+    void request<{ items: PriceRow[] }>("/admin/pricing")
+      .then((payload) => setPrices(payload.items))
+      .catch(() => setPrices([]));
+  }
+
+  function loadReconcile() {
+    void request<ReconcileReport>("/admin/finance/reconciliation")
+      .then((payload) => setReconcile(payload))
+      .catch((exc: unknown) => message.error(apiErrorMessage(exc, "对账失败")));
+  }
+
+  useEffect(() => {
+    loadHolds();
   }, []);
 
   return (
     <div style={{ padding: 24 }}>
       <Typography.Title level={3}>钱包与财务</Typography.Title>
       <Tabs
+        onChange={(key) => {
+          if (key === "orders") loadOrders();
+          if (key === "cards") loadCards();
+          if (key === "holds") loadHolds();
+          if (key === "pricing") loadPrices();
+          if (key === "reconcile") loadReconcile();
+        }}
         items={[
           {
             key: "wallets",
@@ -80,12 +183,12 @@ export default function AdminBillingPage() {
                       render: (_value, row) => (
                         <Button
                           onClick={() => {
-                            void request(`/admin/wallets/${row.user_id}`).then(
-                              (detail) => {
-                                setWalletDetail(detail);
-                                setSelectedUser(row.user_id);
-                              },
-                            );
+                            void request<WalletDetail>(
+                              `/admin/wallets/${row.user_id}`,
+                            ).then((detail) => {
+                              setWalletDetail(detail);
+                              setSelectedUser(row.user_id);
+                            });
                           }}
                         >
                           详情
@@ -99,20 +202,57 @@ export default function AdminBillingPage() {
                     title={`用户 ${selectedUser}`}
                     style={{ marginTop: 16 }}
                   >
-                    <pre>{JSON.stringify(walletDetail, null, 2)}</pre>
-                    <Button
-                      onClick={() => {
+                    <Descriptions size="small" column={2}>
+                      <Descriptions.Item label="可用余额">
+                        ¥{walletDetail?.summary?.available_cny ?? "--"}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="账户状态">
+                        {walletDetail?.summary?.account_status ?? "--"}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="预占">
+                        {walletDetail?.summary?.reserved_micro_cny ?? 0}
+                      </Descriptions.Item>
+                      <Descriptions.Item label="欠款">
+                        {walletDetail?.summary?.debt_micro_cny ?? 0}
+                      </Descriptions.Item>
+                    </Descriptions>
+                    <Table
+                      style={{ marginTop: 12 }}
+                      size="small"
+                      pagination={false}
+                      rowKey="bucket"
+                      dataSource={walletDetail?.summary?.buckets ?? []}
+                      columns={[
+                        { title: "分桶", dataIndex: "bucket" },
+                        { title: "余额", dataIndex: "remaining_cny" },
+                      ]}
+                    />
+                    <Table
+                      style={{ marginTop: 12 }}
+                      size="small"
+                      pagination={false}
+                      rowKey="order_no"
+                      dataSource={walletDetail?.recharge_orders ?? []}
+                      columns={[
+                        { title: "充值单", dataIndex: "order_no" },
+                        { title: "状态", dataIndex: "status" },
+                        { title: "本金", dataIndex: "principal_cny" },
+                      ]}
+                    />
+                    <Popconfirm
+                      title="确认冻结该钱包？"
+                      onConfirm={() => {
                         void request(`/admin/wallets/${selectedUser}/freeze`, {
                           method: "POST",
                           body: JSON.stringify({ reason: "operator freeze" }),
                         }).then(() => message.success("已冻结"));
                       }}
                     >
-                      冻结
-                    </Button>
-                    <Button
-                      style={{ marginLeft: 8 }}
-                      onClick={() => {
+                      <Button style={{ marginTop: 12 }}>冻结</Button>
+                    </Popconfirm>
+                    <Popconfirm
+                      title="确认解冻该钱包？"
+                      onConfirm={() => {
                         void request(
                           `/admin/wallets/${selectedUser}/unfreeze`,
                           {
@@ -124,8 +264,8 @@ export default function AdminBillingPage() {
                         ).then(() => message.success("已解冻"));
                       }}
                     >
-                      解冻
-                    </Button>
+                      <Button style={{ marginLeft: 8 }}>解冻</Button>
+                    </Popconfirm>
                     <Form
                       style={{ marginTop: 12 }}
                       layout="inline"
@@ -349,21 +489,8 @@ export default function AdminBillingPage() {
                           <Button
                             style={{ marginLeft: 8 }}
                             onClick={() => {
-                              void request(
-                                `/admin/refunds/${String(row.id)}/mark-paid`,
-                                {
-                                  method: "POST",
-                                  body: JSON.stringify({
-                                    payout_ref: `pay-${String(row.id)}`,
-                                  }),
-                                },
-                              )
-                                .then(() => message.success("已登记打款"))
-                                .catch((exc: unknown) =>
-                                  message.error(
-                                    apiErrorMessage(exc, "登记失败"),
-                                  ),
-                                );
+                              setPayoutRef("");
+                              setPayoutTarget(String(row.id));
                             }}
                           >
                             登记打款
@@ -500,21 +627,8 @@ export default function AdminBillingPage() {
                           <Button
                             style={{ marginLeft: 8 }}
                             onClick={() => {
-                              void request(
-                                `/admin/approvals/${String(row.id)}/reject`,
-                                {
-                                  method: "POST",
-                                  body: JSON.stringify({
-                                    reason: "operator rejected",
-                                  }),
-                                },
-                              )
-                                .then(() => message.success("已驳回"))
-                                .catch((exc: unknown) =>
-                                  message.error(
-                                    apiErrorMessage(exc, "驳回失败"),
-                                  ),
-                                );
+                              setRejectReason("");
+                              setRejectTarget(String(row.id));
                             }}
                           >
                             驳回
@@ -756,7 +870,63 @@ export default function AdminBillingPage() {
             label: "计价",
             children: (
               <Card>
+                <Table
+                  style={{ marginBottom: 16 }}
+                  rowKey="id"
+                  dataSource={prices}
+                  pagination={false}
+                  onRow={(row) => ({
+                    onClick: () => {
+                      pricingForm.setFieldsValue({
+                        model_ref: row.model_ref,
+                        input_cny_per_1m: row.input_cny_per_1m,
+                        output_cny_per_1m: row.output_cny_per_1m,
+                        cost_input_cny_per_1m: row.cost_input_cny_per_1m,
+                        cost_output_cny_per_1m: row.cost_output_cny_per_1m,
+                        unit_price_cny: row.unit_price_cny ?? "",
+                        hold_cap_cny: row.hold_cap_cny ?? "",
+                      });
+                    },
+                    style: { cursor: "pointer" },
+                  })}
+                  columns={[
+                    {
+                      title: "类型",
+                      dataIndex: "model_ref",
+                      render: (value: string) =>
+                        value.startsWith("plugin:") ? "插件" : "模型",
+                    },
+                    { title: "模型 / 插件", dataIndex: "model_ref" },
+                    { title: "输入售价", dataIndex: "input_cny_per_1m" },
+                    { title: "输出售价", dataIndex: "output_cny_per_1m" },
+                    { title: "输入成本", dataIndex: "cost_input_cny_per_1m" },
+                    { title: "输出成本", dataIndex: "cost_output_cny_per_1m" },
+                    {
+                      title: "插件单价",
+                      dataIndex: "unit_price_cny",
+                      render: (value: string | null) => value || "—",
+                    },
+                    {
+                      title: "插件成本",
+                      dataIndex: "cost_unit_price_cny",
+                      render: (value: string | null) => value || "—",
+                    },
+                    { title: "预占上限", dataIndex: "hold_cap_cny" },
+                    {
+                      title: "状态",
+                      dataIndex: "enabled",
+                      render: (value: boolean) => (value ? "生效" : "停用"),
+                    },
+                    {
+                      title: "生效时间",
+                      dataIndex: "effective_from",
+                      render: (value: number) =>
+                        formatServerDateTime(value, timeZone),
+                    },
+                  ]}
+                />
                 <Form
+                  form={pricingForm}
                   layout="vertical"
                   onFinish={async (values: Record<string, string>) => {
                     try {
@@ -780,6 +950,7 @@ export default function AdminBillingPage() {
                         }),
                       });
                       message.success("已保存计价");
+                      loadPrices();
                     } catch (exc) {
                       message.error(apiErrorMessage(exc, "保存失败"));
                     }
@@ -841,11 +1012,7 @@ export default function AdminBillingPage() {
               <Card>
                 <Button
                   onClick={() => {
-                    void request("/admin/finance/reconciliation")
-                      .then((payload) => setReconcile(payload))
-                      .catch((exc: unknown) =>
-                        message.error(apiErrorMessage(exc, "对账失败")),
-                      );
+                    loadReconcile();
                   }}
                 >
                   刷新三口径对账
@@ -875,34 +1042,127 @@ export default function AdminBillingPage() {
                 <Button
                   style={{ marginLeft: 8 }}
                   onClick={() => {
-                    const payload = reconcile as {
-                      buckets?: Record<string, { ledger_micro_cny: number }>;
-                    } | null;
-                    const lines = ["bucket,ledger_micro_cny"];
-                    Object.entries(payload?.buckets ?? {}).forEach(
-                      ([name, row]) => {
-                        lines.push(`${name},${row.ledger_micro_cny}`);
-                      },
-                    );
-                    const blob = new Blob([lines.join("\n")], {
-                      type: "text/csv",
-                    });
-                    const url = URL.createObjectURL(blob);
-                    const link = document.createElement("a");
-                    link.href = url;
-                    link.download = "reconciliation.csv";
-                    link.click();
-                    URL.revokeObjectURL(url);
+                    void fetch(getApiUrl("/admin/finance/reconciliation.csv"), {
+                      headers: { Authorization: `Bearer ${getAuthToken()}` },
+                    })
+                      .then((response) => response.blob())
+                      .then((blob) => {
+                        const url = URL.createObjectURL(blob);
+                        const link = document.createElement("a");
+                        link.href = url;
+                        link.download = "reconciliation.csv";
+                        link.click();
+                        URL.revokeObjectURL(url);
+                      });
                   }}
                 >
                   下载 CSV
                 </Button>
-                <pre>{JSON.stringify(reconcile, null, 2)}</pre>
+                <Descriptions style={{ marginTop: 16 }} size="small" column={2}>
+                  <Descriptions.Item label="守恒">
+                    {reconcile
+                      ? reconcile.conservation_ok
+                        ? "通过"
+                        : "有差异"
+                      : "加载中"}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="全局账本">
+                    {reconcile?.ledger_delta_micro_cny ?? "—"}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="全局余额">
+                    {reconcile?.active_remaining_micro_cny ?? "—"}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="全局误差">
+                    {reconcile?.global_conservation_error_micro_cny ?? "—"}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="欠款侧流水">
+                    {reconcile?.debt_side_delta_micro_cny ?? "—"}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="欠款账户">
+                    {reconcile?.debt_accounts_micro_cny ?? "—"}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="欠款侧误差">
+                    {reconcile?.debt_side_error_micro_cny ?? "—"}
+                  </Descriptions.Item>
+                </Descriptions>
+                <Table
+                  style={{ marginTop: 16 }}
+                  size="small"
+                  pagination={false}
+                  rowKey="bucket"
+                  dataSource={Object.entries(reconcile?.buckets ?? {}).map(
+                    ([bucket, row]) => ({ bucket, ...row }),
+                  )}
+                  columns={[
+                    { title: "分桶", dataIndex: "bucket" },
+                    { title: "账本汇总", dataIndex: "ledger_micro_cny" },
+                    { title: "余额", dataIndex: "remaining_micro_cny" },
+                    { title: "误差", dataIndex: "error_micro_cny" },
+                  ]}
+                />
               </Card>
             ),
           },
         ]}
       />
+      <Modal
+        title="登记打款"
+        open={payoutTarget !== null}
+        onCancel={() => setPayoutTarget(null)}
+        onOk={() => {
+          if (!payoutTarget || !payoutRef.trim()) {
+            message.error("请填写打款流水号");
+            return;
+          }
+          void request(`/admin/refunds/${payoutTarget}/mark-paid`, {
+            method: "POST",
+            body: JSON.stringify({ payout_ref: payoutRef.trim() }),
+          })
+            .then(() => {
+              message.success("已登记打款");
+              setPayoutTarget(null);
+              loadOrders();
+            })
+            .catch((exc: unknown) =>
+              message.error(apiErrorMessage(exc, "登记失败")),
+            );
+        }}
+      >
+        <Input
+          value={payoutRef}
+          placeholder="实际打款流水号"
+          onChange={(event) => setPayoutRef(event.target.value)}
+        />
+      </Modal>
+      <Modal
+        title="驳回复核"
+        open={rejectTarget !== null}
+        onCancel={() => setRejectTarget(null)}
+        onOk={() => {
+          if (!rejectTarget || rejectReason.trim().length < 5) {
+            message.error("请填写至少 5 个字的驳回原因");
+            return;
+          }
+          void request(`/admin/approvals/${rejectTarget}/reject`, {
+            method: "POST",
+            body: JSON.stringify({ reason: rejectReason.trim() }),
+          })
+            .then(() => {
+              message.success("已驳回");
+              setRejectTarget(null);
+              loadOrders();
+            })
+            .catch((exc: unknown) =>
+              message.error(apiErrorMessage(exc, "驳回失败")),
+            );
+        }}
+      >
+        <Input
+          value={rejectReason}
+          placeholder="驳回原因"
+          onChange={(event) => setRejectReason(event.target.value)}
+        />
+      </Modal>
     </div>
   );
 }

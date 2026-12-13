@@ -27,7 +27,7 @@ from octop.infra.credits.billing import (
 from octop.infra.db.repos._base import now_ts
 from octop.infra.errors import ErrorCode, MossworkError
 from octop.infra.identity.phone_auth import normalize_phone
-from octop.infra.payments import mock_enabled, mock_secret
+from octop.infra.payments import mock_enabled, mock_secret, record_mock_channel_paid
 from octop.infra.payments.webhook import apply_webhook
 from octop.infra.promos.service import PromoService
 from octop.infra.users.identity import User
@@ -391,6 +391,7 @@ async def mock_pay(
 
     if not mock_enabled():
         raise MossworkError(ErrorCode.FORBIDDEN, "mock payments are disabled", status=403)
+    record_mock_channel_paid(server.services.db, order_no)
     order = RechargeService(server.services.db).get_user_order(user.id, order_no)
     secret = mock_secret(server.services.secret_repo)
     body = json.dumps(

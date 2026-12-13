@@ -319,6 +319,30 @@ def reconciliation_overview(
     }
 
 
+def reconciliation_csv(db: DatabasePool) -> bytes:
+    """Three-way conservation rows in the same columns as the workbook overview."""
+    report = reconciliation_overview(db, campaign_id=None, start=None, end=None, ledger_limit=1)
+    lines = ["scope,ledger_micro_cny,remaining_micro_cny,error_micro_cny,conservation_ok"]
+    buckets = report["buckets"]
+    for name in ("paid", "bonus", "promo", "comp"):
+        row = buckets[name]
+        lines.append(
+            f"{name},{row['ledger_micro_cny']},{row['remaining_micro_cny']},{row['error_micro_cny']},"
+            f"{row['error_micro_cny'] == 0}"
+        )
+    lines.append(
+        "debt_side,"
+        f"{report['debt_side_delta_micro_cny']},{report['debt_accounts_micro_cny']},"
+        f"{report['debt_side_error_micro_cny']},{report['debt_side_error_micro_cny'] == 0}"
+    )
+    lines.append(
+        "global,"
+        f"{report['ledger_delta_micro_cny']},{report['active_remaining_micro_cny']},"
+        f"{report['global_conservation_error_micro_cny']},{report['conservation_ok']}"
+    )
+    return ("\n".join(lines) + "\n").encode()
+
+
 def reconciliation_filename(slug: str | None, day: str) -> str:
     """PRD workbook name: ``reconciliation_{slug}_{YYYYMMDD}.xlsx``.
 

@@ -2283,4 +2283,8 @@ def _run_migrations(db: DatabasePool) -> None:
     _grant_default_nav_permissions(db)
     if _table_exists(db, "prepaid_card_batches"):
         _ensure_column(db, "prepaid_card_batches", "exported_at", "INTEGER")
+    if _table_exists(db, "payment_transactions"):
+        _ensure_column(
+            db, "payment_transactions", "channel_status", "TEXT NOT NULL DEFAULT 'unknown'"
+        )
     _ensure_credit_approval_schema(db)

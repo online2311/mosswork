@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from octop.infra.db.repos._base import now_ts
 from octop.infra.errors import ErrorCode, MossworkError
 
 
@@ -54,12 +55,34 @@ class PaymentProvider(Protocol):
     def refund(self, order: Any, amount_micro_cny: int, refund_no: str) -> str: ...
 
 
-_channel_paid: set[str] = set()
-
-
-def mark_mock_channel_paid(order_no: str) -> None:
-    """Record a channel-side payment that has not arrived as a webhook."""
-    _channel_paid.add(order_no)
+def record_mock_channel_paid(db: Any, order_no: str) -> None:
+    """Persist a mock-channel payment. Survives restart and is shared by every worker."""
+    ts = now_ts()
+    with db.transaction() as conn:
+        order = conn.execute(
+            "SELECT id, principal_micro_cny FROM recharge_orders WHERE order_no = ?",
+            (order_no,),
+        ).fetchone()
+        if order is None:
+            raise MossworkError(ErrorCode.NOT_FOUND, "recharge order not found")
+        updated = conn.execute(
+            """
+            UPDATE payment_transactions
+            SET channel_status = 'paid', updated_at = ?
+            WHERE order_id = ? AND kind = 'payment'
+            """,
+            (ts, int(order["id"])),
+        )
+        if int(updated.rowcount or 0) == 0:
+            conn.execute(
+                """
+                INSERT INTO payment_transactions(
+                  order_id, provider, provider_txn_id, kind, amount_minor, currency,
+                  status, channel_status, created_at, updated_at
+                ) VALUES (?, 'mock', ?, 'payment', ?, 'CNY', 'pending', 'paid', ?, ?)
+                """,
+                (int(order["id"]), f"mock-{order_no}", int(order["principal_micro_cny"]), ts, ts),
+            )
 
 
 class MockPaymentProvider:
@@ -108,17 +131,31 @@ class MockPaymentProvider:
         )
 
     def query(self, order: Any) -> PaymentStatus:
-        """Channel status, independent of the local payment_transactions row."""
-        if order is None:
+        """Read the persisted mock-channel status, not the webhook settlement flag."""
+        if self._db is None or order is None:
             return PaymentStatus(paid=False, closed=False, amount_micro_cny=0, provider_txn_id="")
         number = str(order["order_no"])
-        amount = int(order["principal_micro_cny"]) if "principal_micro_cny" in order else 0
-        paid = number in _channel_paid
+        with self._db.connect() as conn:
+            txn = conn.execute(
+                """
+                SELECT channel_status, amount_minor, provider_txn_id
+                FROM payment_transactions
+                WHERE order_id = (
+                  SELECT id FROM recharge_orders WHERE order_no = ?
+                ) AND kind = 'payment'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (number,),
+            ).fetchone()
+        if txn is None or str(txn["channel_status"] or "") != "paid":
+            return PaymentStatus(
+                paid=False, closed=False, amount_micro_cny=0, provider_txn_id=f"mock-{number}"
+            )
         return PaymentStatus(
-            paid=paid,
+            paid=True,
             closed=False,
-            amount_micro_cny=amount,
-            provider_txn_id=f"mock-{number}",
+            amount_micro_cny=int(txn["amount_minor"]),
+            provider_txn_id=str(txn["provider_txn_id"] or f"mock-{number}"),
         )
 
     def close(self, order: Any) -> None:

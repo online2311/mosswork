@@ -358,6 +358,20 @@ async def finance_reconciliation_xlsx(
     )
 
 
+@router.get("/finance/reconciliation.csv", summary="Download the three-way reconciliation CSV")
+async def finance_reconciliation_csv(
+    _user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> RawResponse:
+    from octop.infra.credits.reconcile import reconciliation_csv
+
+    return RawResponse(
+        reconciliation_csv(server.services.db),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="reconciliation.csv"'},
+    )
+
+
 class PaidBody(BaseModel):
     payout_ref: str = Field(min_length=1)
 

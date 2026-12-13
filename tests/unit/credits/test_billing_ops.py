@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ from octop.infra.credits.billing import (
 from octop.infra.credits.cards import CardService, load_card_pepper, luhn_check_digit
 from octop.infra.credits.guards import begin_billed_stream, external_event_http_denied
 from octop.infra.credits.holds import (
+    begin_plugin_hold,
     mark_settlement_failed,
     place_hold,
     reconcile_reserved,
@@ -1131,9 +1133,9 @@ def test_mismatch_alert_is_deduped_and_query_credits(
             "SELECT COUNT(*) AS n FROM audit_log WHERE action = 'credits.payment.alert'"
         ).fetchone()
     assert int(alerts["n"]) == 1
-    from octop.infra.payments import mark_mock_channel_paid
+    from octop.infra.payments import record_mock_channel_paid
 
-    mark_mock_channel_paid(str(order["order_no"]))
+    record_mock_channel_paid(pool, str(order["order_no"]))
     with pool.transaction() as conn:
         conn.execute(
             "UPDATE recharge_orders SET expire_at = 1 WHERE id = ?",
@@ -1320,7 +1322,7 @@ def test_approval_is_unique_and_reviewed_by_someone_else(
 
 
 def test_lost_webhook_is_recovered_by_query(tmp_path: Path) -> None:
-    from octop.infra.payments import mark_mock_channel_paid
+    from octop.infra.payments import record_mock_channel_paid
 
     pool, _admin = _db(tmp_path)
     user_id = _user(pool, "channel")
@@ -1329,10 +1331,24 @@ def test_lost_webhook_is_recovered_by_query(tmp_path: Path) -> None:
     order = service.create_online(
         user_id=user_id, amount_micro=10_000_000, provider="mock", idempotency_key="ch-1"
     )
-    mark_mock_channel_paid(str(order["order_no"]))
+    record_mock_channel_paid(pool, str(order["order_no"]))
     found = service.get_user_order(user_id, str(order["order_no"]), query=True)
+    again = service.get_user_order(user_id, str(order["order_no"]), query=True)
     assert found["status"] == "credited"
+    assert again["status"] == "credited"
     assert wallet_summary(pool, user_id)["available_micro_cny"] == 10_000_000
+    scanned = service.create_online(
+        user_id=user_id, amount_micro=10_000_000, provider="mock", idempotency_key="ch-2"
+    )
+    record_mock_channel_paid(pool, str(scanned["order_no"]))
+    with pool.transaction() as conn:
+        conn.execute(
+            "UPDATE recharge_orders SET expire_at = 1 WHERE order_no = ?",
+            (scanned["order_no"],),
+        )
+    assert sweep_pending(pool, now=10) == 0
+    assert sweep_pending(pool, now=10) == 0
+    assert wallet_summary(pool, user_id)["available_micro_cny"] == 20_000_000
 
 
 def test_refund_approve_pay_and_reject(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1431,3 +1447,240 @@ def test_invoice_statement_and_card_void(tmp_path: Path) -> None:
     )
     voided = cards.set_status(number, "voided", actor_id=admin)
     assert voided["status"] == "voided"
+
+
+def test_consume_debits_promo_before_paid(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "order")
+    _enable(pool, user_id)
+    _price(pool, admin)
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=400_000,
+            expires_at=2_000_000_000,
+            source="voucher",
+            kind="redeem",
+            now=10,
+            bucket="promo",
+            dialect="sqlite",
+        )
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=1_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=11,
+            bucket="paid",
+            dialect="sqlite",
+        )
+    hold_id = place_hold(
+        pool,
+        user_id=user_id,
+        request_id="order-1",
+        kind="model",
+        model_ref="demo/m",
+        amount=500_000,
+        max_slots=5,
+    )
+    assert hold_id
+    settle_hold(pool, int(hold_id), {"output_tokens": 500_000})
+    with pool.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT bucket FROM credit_ledger
+            WHERE user_id = ? AND kind = 'consume'
+            ORDER BY id
+            """,
+            (user_id,),
+        ).fetchall()
+    assert [str(row["bucket"]) for row in rows] == ["promo", "paid"]
+
+
+def test_plugin_hold_is_released_when_the_call_fails(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "plugin")
+    _enable(pool, user_id)
+    upsert_pricing(
+        pool,
+        model_ref="plugin:asr",
+        input_micro=0,
+        output_micro=0,
+        cache_read_micro=0,
+        cache_write_micro=0,
+        effective_from=1,
+        enabled=True,
+        actor_id=admin,
+        unit="call",
+        unit_price_micro=200_000,
+    )
+    upsert_pricing(
+        pool,
+        model_ref="plugin:video",
+        input_micro=0,
+        output_micro=0,
+        cache_read_micro=0,
+        cache_write_micro=0,
+        effective_from=1,
+        enabled=True,
+        actor_id=admin,
+        unit="second",
+        unit_price_micro=100_000,
+    )
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=2_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+    voice = begin_plugin_hold(pool, user_id, "asr", 1)
+    assert voice
+    assert release_hold(pool, int(voice))
+    assert wallet_summary(pool, user_id)["reserved_micro_cny"] == 0
+    video = begin_plugin_hold(pool, user_id, "video", 5)
+    assert video
+    settle_hold(pool, int(video), {"units": 3})
+    with pool.connect() as conn:
+        charged = conn.execute(
+            "SELECT COALESCE(SUM(-delta_micro_cny), 0) AS total FROM credit_ledger WHERE user_id = ? AND kind = 'consume'",
+            (user_id,),
+        ).fetchone()
+    assert int(charged["total"]) == 300_000
+    broke = _user(pool, "broke")
+    _enable(pool, broke)
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=broke,
+            amount=100_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+    with pytest.raises(MossworkError) as denied:
+        begin_plugin_hold(pool, broke, "asr", 1)
+    assert denied.value.code is ErrorCode.CREDIT_HOLD_INSUFFICIENT
+
+
+def test_low_balance_alert_and_reconciliation_gap(tmp_path: Path) -> None:
+    from octop.infra.credits.reconcile import reconciliation_csv, reconciliation_overview
+
+    pool, _admin = _db(tmp_path)
+    user_id = _user(pool, "alert")
+    _enable(pool, user_id)
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=1_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+        conn.execute(
+            "UPDATE credit_accounts SET low_balance_threshold_micro_cny = ? WHERE user_id = ?",
+            (2_000_000, user_id),
+        )
+    assert wallet_summary(pool, user_id)["low_balance_alert"] is True
+    with pool.transaction() as conn:
+        conn.execute(
+            "UPDATE credit_grants SET remaining_micro_cny = remaining_micro_cny + 1000 WHERE user_id = ?",
+            (user_id,),
+        )
+    report = reconciliation_overview(pool, campaign_id=None, start=None, end=None)
+    assert report["conservation_ok"] is False
+    assert report["buckets"]["paid"]["error_micro_cny"] != 0
+    csv_text = reconciliation_csv(pool).decode()
+    assert "debt_side" in csv_text
+    assert "global" in csv_text
+    assert "paid" in csv_text
+
+
+def test_named_card_loss_replace_and_return(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    owner = _user(pool, "named")
+    _enable(pool, owner)
+    cards = CardService(pool, pepper=b"pepper")
+    created = cards.create_batch(
+        face_value_micro=1_000_000,
+        sale_price_micro=1_000_000,
+        quantity=1,
+        brand_code="1234",
+        sales_channel="gift",
+        actor_id=admin,
+    )
+    exported = cards.export_batch(int(created["id"]), actor_id=admin)
+    number = exported["pins"][0]["card_no"]
+    pin = exported["pins"][0]["pin"]
+    cards.stock_out(
+        int(created["id"]),
+        card_no_from=number,
+        card_no_to=number,
+        receiver="desk",
+        amount_received_micro=0,
+        actor_id=admin,
+        approver_id=None,
+    )
+    cards.redeem(user_id=owner, card_no=number, pin=pin, client_ip="10.2.2.2")
+    before = wallet_summary(pool, owner)["total_remaining_micro_cny"]
+    assert cards.report_loss(number, actor_id=admin)["wallet_frozen"] is True
+    assert wallet_summary(pool, owner)["total_remaining_micro_cny"] == before
+    replaced = cards.replace_card(number, actor_id=admin)
+    assert replaced["pin"]
+    assert replaced["pin"] != pin
+    returned = cards.register_return(
+        card_no=replaced["card_no"],
+        actor_id=admin,
+        identity_verified=True,
+        payee_name="甲",
+        payout_method="original",
+    )
+    assert returned["invoice_reversal"] is True
+
+
+def test_phone_claim_savepoint_keeps_one_user(tmp_path: Path) -> None:
+    from octop.infra.promos.service import PromoService
+
+    pool, _admin = _db(tmp_path)
+    phone = "13800138000"
+    winner = UserRepo(pool).create(username="winner", password_hash="x", role="user")
+    with pool.transaction() as conn:
+        conn.execute("UPDATE users SET phone = ? WHERE id = ?", (phone, winner))
+    service = PromoService(pool)
+    with pool.transaction() as conn:
+        found, created = service._user_for_phone(
+            conn,
+            phone=phone,
+            display_name=None,
+            role="external_event_user",
+            now=1,
+        )
+        assert found == winner
+        assert created is False
+        conn.execute("SAVEPOINT claim_phone_user")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO users(username, password_hash, role, display_name, locale, "
+                "disabled, created_at, permissions, phone) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                ("other-phone", "x", "user", "n", "zh", 1, "[]", phone),
+            )
+        conn.execute("ROLLBACK TO SAVEPOINT claim_phone_user")
+        conn.execute("RELEASE SAVEPOINT claim_phone_user")
+        row = conn.execute("SELECT id FROM users WHERE phone = ?", (phone,)).fetchone()
+        assert int(row["id"]) == winner

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Card, Form, Input, Table, Typography } from "antd";
+import { QRCodeSVG } from "qrcode.react";
 import { request } from "../../api/request";
 import { apiErrorMessage } from "../../utils/apiError";
 import { message } from "../../utils/antdMessage";
@@ -168,7 +169,10 @@ export default function WalletPage() {
         </Form>
         {pendingOrder ? (
           <div style={{ marginTop: 12 }}>
-            <Typography.Text>收银台：{payUrl}</Typography.Text>
+            <QRCodeSVG value={payUrl || pendingOrder} size={160} />
+            <div>
+              <Typography.Text>收银台：{payUrl}</Typography.Text>
+            </div>
             <div style={{ marginTop: 8 }}>
               <Button
                 style={{ marginTop: 12 }}

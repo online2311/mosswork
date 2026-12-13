@@ -22,6 +22,8 @@ ALTER TABLE usage_log ADD COLUMN pricing_id INTEGER;
 
 ALTER TABLE prepaid_card_batches ADD COLUMN exported_at INTEGER;
 
+ALTER TABLE payment_transactions ADD COLUMN channel_status TEXT NOT NULL DEFAULT 'unknown';
+
 UPDATE model_pricing
 SET locked_at = created_at
 WHERE locked_at IS NULL
