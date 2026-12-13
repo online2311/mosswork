@@ -106,8 +106,12 @@ class PhoneSmsService:
         digest = hash_code(code, self._secret)
         outcome = "ok"
         with self._db.transaction() as conn:
+            lock = " FOR UPDATE" if self._db.dialect == "postgresql" else ""
+            if self._db.dialect == "postgresql":
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (f"sms:{phone}:{purpose}",))
             row = conn.execute(
-                "SELECT code_hash, expires_at, attempts FROM phone_sms_codes WHERE phone = ? AND purpose = ?",
+                "SELECT code_hash, expires_at, attempts FROM phone_sms_codes "
+                f"WHERE phone = ? AND purpose = ?{lock}",
                 (phone, purpose),
             ).fetchone()
             if row is None or int(row["expires_at"]) <= ts:
@@ -137,10 +141,12 @@ class PhoneSmsService:
                     )
                     outcome = "bad"
             else:
-                conn.execute(
-                    "DELETE FROM phone_sms_codes WHERE phone = ? AND purpose = ?",
-                    (phone, purpose),
+                deleted = conn.execute(
+                    "DELETE FROM phone_sms_codes WHERE phone = ? AND purpose = ? AND code_hash = ?",
+                    (phone, purpose, str(row["code_hash"])),
                 )
+                if deleted.rowcount != 1:
+                    outcome = "missing"
         if outcome == "locked":
             raise MossworkError(ErrorCode.SMS_RATE_LIMITED, "too many attempts", status=429)
         if outcome != "ok":
@@ -157,8 +163,11 @@ class PhoneSmsService:
         expires: int,
         client_ip: str,
     ) -> int:
+        lock = " FOR UPDATE" if self._db.dialect == "postgresql" else ""
+        if self._db.dialect == "postgresql":
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (f"sms:{phone}:{purpose}",))
         existing = conn.execute(
-            "SELECT created_at FROM phone_sms_codes WHERE phone = ? AND purpose = ?",
+            "SELECT created_at FROM phone_sms_codes WHERE phone = ? AND purpose = ?" + lock,
             (phone, purpose),
         ).fetchone()
         if existing is not None:

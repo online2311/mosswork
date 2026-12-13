@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from octop.api.deps import current_user, get_server, require_admin
@@ -16,6 +16,7 @@ from octop.infra.credits.billing import (
     cny_to_micro,
     ledger_page,
     list_pricing,
+    lookup_pricing,
     manual_adjust,
     upsert_pricing,
     wallet_summary,
@@ -87,6 +88,17 @@ class AdjustBody(BaseModel):
     delta_cny: str
     valid_days: int = 365
     reason: str = Field(min_length=1, max_length=500)
+    bucket: str | None = None
+    idempotency_key: str | None = None
+
+    @field_validator("delta_cny")
+    @classmethod
+    def _delta_is_decimal(cls, value: str) -> str:
+        try:
+            Decimal(value)
+        except InvalidOperation as exc:
+            raise ValueError("invalid amount") from exc
+        return value
 
     @model_validator(mode="after")
     def _target(self) -> AdjustBody:
@@ -131,7 +143,19 @@ async def ledger(
     user: User = Depends(current_user),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    if kind not in {"all", "redeem", "consume", "expire", "adjust"}:
+    if kind not in {
+        "all",
+        "redeem",
+        "consume",
+        "expire",
+        "adjust",
+        "topup",
+        "bonus",
+        "refund",
+        "debt",
+        "debt_repay",
+        "writeoff",
+    }:
         raise MossworkError(ErrorCode.FORBIDDEN, "unknown ledger kind", status=400)
     return ledger_page(server.services.db, user.id, page=page, page_size=page_size, kind=kind)
 
@@ -160,21 +184,25 @@ async def put_pricing(
     user: User = Depends(require_admin()),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    current = {item["model_ref"]: item for item in list_pricing(server.services.db)}
-    prior = current.get(body.model_ref)
-    cache_read = body.cache_read_cny_per_1m
-    cache_write = body.cache_write_cny_per_1m
-    if cache_read is None:
-        cache_read = str(prior["cache_read_cny_per_1m"]) if prior else "0"
-    if cache_write is None:
-        cache_write = str(prior["cache_write_cny_per_1m"]) if prior else "0"
+    cache_read_micro: int | None
+    cache_write_micro: int | None
+    with server.services.db.connect() as conn:
+        prior = lookup_pricing(conn, body.model_ref, now_ts())
+    if body.cache_read_cny_per_1m is None:
+        cache_read_micro = prior.cache_read_micro_cny_per_1m if prior else 0
+    else:
+        cache_read_micro = cny_to_micro(body.cache_read_cny_per_1m)
+    if body.cache_write_cny_per_1m is None:
+        cache_write_micro = prior.cache_write_micro_cny_per_1m if prior else 0
+    else:
+        cache_write_micro = cny_to_micro(body.cache_write_cny_per_1m)
     upsert_pricing(
         server.services.db,
         model_ref=body.model_ref,
         input_micro=cny_to_micro(body.input_cny_per_1m),
         output_micro=cny_to_micro(body.output_cny_per_1m),
-        cache_read_micro=cny_to_micro(cache_read),
-        cache_write_micro=cny_to_micro(cache_write),
+        cache_read_micro=cache_read_micro,
+        cache_write_micro=cache_write_micro,
         effective_from=body.effective_from if body.effective_from is not None else now_ts(),
         enabled=body.enabled,
         actor_id=user.id,
@@ -255,5 +283,143 @@ async def adjust(
         valid_days=body.valid_days,
         reason=body.reason,
         actor=user.username,
+        bucket=body.bucket,
+        idempotency_key=body.idempotency_key,
     )
     return applied
+
+
+class OnlineRechargeBody(BaseModel):
+    amount_cny: str
+    provider: str = "mock"
+    idempotency_key: str | None = None
+
+
+class CardRedeemBody(BaseModel):
+    card_no: str = Field(min_length=8, max_length=32)
+    pin: str = Field(min_length=8, max_length=32)
+    captcha_token: str | None = None
+
+
+class PreferenceBody(BaseModel):
+    low_balance_cny: str | None = None
+
+
+@router.post("/recharge-orders", summary="Start an online recharge")
+async def create_recharge(
+    body: OnlineRechargeBody,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, Any]:
+    from octop.infra.credits.recharge import RechargeService
+
+    key = idempotency_key or body.idempotency_key
+    if not key:
+        raise MossworkError(
+            ErrorCode.IDEMPOTENCY_CONFLICT, "idempotency key is required", status=400
+        )
+    return RechargeService(server.services.db).create_online(
+        user_id=user.id,
+        amount_micro=cny_to_micro(body.amount_cny),
+        provider=body.provider,
+        idempotency_key=key,
+    )
+
+
+@router.get("/recharge-orders", summary="List my recharge orders")
+async def my_recharge_orders(
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.recharge import RechargeService
+
+    return {"items": RechargeService(server.services.db).list_user_orders(user.id)}
+
+
+@router.get("/recharge-orders/{order_no}", summary="Read one recharge order")
+async def my_recharge_order(
+    order_no: str,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.recharge import RechargeService
+
+    return RechargeService(server.services.db).get_user_order(user.id, order_no, query=True)
+
+
+@router.post("/cards/redeem", summary="Redeem a prepaid card")
+async def redeem_card(
+    body: CardRedeemBody,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.auth.turnstile import ensure_turnstile
+    from octop.infra.credits.cards import CardService
+
+    await ensure_turnstile(body.captcha_token, "wallet")
+    secret = server.services.secret_repo.get("prepaid_card.pin_pepper")
+    pepper = secret or b"test-card-pepper"
+    return CardService(server.services.db, pepper=pepper).redeem(
+        user_id=user.id,
+        card_no=body.card_no,
+        pin=body.pin,
+        client_ip="wallet",
+    )
+
+
+@router.get("/statements", summary="Monthly wallet statement")
+async def statements(
+    month: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return {
+        "month": month,
+        "user_id": user.id,
+        "items": ledger_page(server.services.db, user.id, page=1, page_size=50, kind="all"),
+    }
+
+
+@router.put("/preferences", summary="Wallet notification preferences")
+async def preferences(
+    body: PreferenceBody,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.billing import lock_account
+
+    threshold = None if body.low_balance_cny is None else cny_to_micro(body.low_balance_cny)
+    with server.services.db.transaction() as conn:
+        lock_account(conn, user.id, now_ts(), server.services.db.dialect)
+        conn.execute(
+            "UPDATE credit_accounts SET low_balance_threshold_micro_cny = ?, updated_at = ? WHERE user_id = ?",
+            (threshold, now_ts(), user.id),
+        )
+    return {"low_balance_cny": body.low_balance_cny}
+
+
+class InvoiceBody(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    amount_cny: str
+    order_no: str | None = None
+
+
+@router.post("/invoices", summary="Request an invoice for paid balance")
+async def request_invoice(
+    body: InvoiceBody,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, str]:
+    with server.services.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO audit_log(ts, actor, action, target, payload) VALUES (?, ?, ?, ?, ?)",
+            (
+                now_ts(),
+                user.username,
+                "credits.invoice.request",
+                str(user.id),
+                body.model_dump_json(),
+            ),
+        )
+    return {"status": "requested"}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { Alert, Button, Drawer, Input, Modal, Table, Tag, Tooltip } from "antd";
 import { Wallet } from "lucide-react";
@@ -175,6 +176,7 @@ export default function CreditBadge({
             <span className={styles.balanceUnit}>¥</span>
             {summary.available_cny}
           </p>
+          <Link to="/wallet">{t("credits.openWallet", "钱包")}</Link>
           {summary.available_micro_cny <= 0 ? (
             <Alert
               type="warning"

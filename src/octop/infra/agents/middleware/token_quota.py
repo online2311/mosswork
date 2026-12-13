@@ -8,7 +8,8 @@ from langchain.agents.middleware import AgentMiddleware
 from langgraph.config import get_config
 from moss_harness.middleware.runtime import runtime_config
 
-from octop.infra.credits.guards import begin_billed_stream, release_stream
+from octop.infra.credits.guards import begin_billed_stream
+from octop.infra.credits.holds import release_hold, settle_hold
 from octop.infra.users.resource_policy import (
     assert_credit_precheck_available,
     assert_token_quota_available,
@@ -65,20 +66,41 @@ class TokenQuotaMiddleware(AgentMiddleware[Any, Any]):
         """Re-check balance and hold one stream slot for every model round."""
         configurable = runtime_config(request).get("configurable") or {}
         user_id = configurable_user_id()
-        held = False
+        hold_id: int | None = None
         db = getattr(self._policies, "_db", None)
+        model_ref = _request_model_ref(request, configurable.get("model"))
+        turn_key = configurable.get("turn_key")
         if user_id is not None and db is not None:
             assert_token_quota_available(self._policies, self._usage, user_id)
-            held = begin_billed_stream(
+            hold_id = begin_billed_stream(
                 db,
                 user_id,
-                _request_model_ref(request, configurable.get("model")),
+                model_ref,
+                turn_key if isinstance(turn_key, str) else None,
             )
         try:
-            return await handler(request)
-        finally:
-            if held and user_id is not None:
-                release_stream(user_id)
+            response = await handler(request)
+        except Exception:
+            if hold_id is not None and db is not None:
+                release_hold(db, hold_id)
+            raise
+        if hold_id is not None and db is not None:
+            usage = getattr(response, "usage_metadata", None) or {}
+            if not isinstance(usage, dict):
+                usage = {}
+            details = usage.get("input_token_details") or {}
+            settle_hold(
+                db,
+                hold_id,
+                {
+                    "uncached_input_tokens": int(usage.get("input_tokens") or 0)
+                    - int(details.get("cache_read") or 0),
+                    "cache_read_tokens": int(details.get("cache_read") or 0),
+                    "cache_write_tokens": int(details.get("cache_creation") or 0),
+                    "output_tokens": int(usage.get("output_tokens") or 0),
+                },
+            )
+        return response
 
 
 __all__ = ["TokenQuotaMiddleware", "configurable_user_id"]

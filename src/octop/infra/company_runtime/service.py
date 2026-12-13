@@ -27,7 +27,8 @@ from octop.infra.company_runtime import CHECKPOINT_FORMAT, PROTOCOL_VERSION
 from octop.infra.company_runtime.compatibility import validated_snapshot
 from octop.infra.company_runtime.model_context import model_token_limits
 from octop.infra.credits.billing import settle_usage
-from octop.infra.credits.guards import begin_billed_stream, release_stream, visible_event_tools
+from octop.infra.credits.guards import begin_billed_stream, visible_event_tools
+from octop.infra.credits.holds import mark_settlement_failed, release_hold, settle_hold
 from octop.infra.db.repos.company_runtime import CompanyRuntimeRepo, RuntimeConflict, encode
 from octop.infra.db.repos.execution import ExecutionConflict
 from octop.infra.db.repos.thread_messages import ThreadMessageInput
@@ -686,9 +687,6 @@ class CompanyRuntimeService:
             # StreamingResponse cancels this scope again while the client is
             # disconnecting. Finish both writes before acknowledging teardown.
             with CancelScope(shield=True):
-                if held_stream:
-                    release_stream(self.owner)
-                    held_stream = False
                 if shared is not None:
                     assert execution is not None
                     with suppress(Exception):
@@ -727,19 +725,44 @@ class CompanyRuntimeService:
                     cache_write_tokens=cache_write_tokens,
                     **({"execution_id": shared["run_id"]} if shared is not None else {}),
                 )
+                usage_payload = {
+                    "uncached_input_tokens": uncached_input_tokens,
+                    "cache_read_tokens": cache_read_tokens,
+                    "cache_write_tokens": cache_write_tokens,
+                    "output_tokens": output_tokens,
+                }
                 try:
-                    await offload(
-                        settle_usage,
-                        self.services.db,
-                        usage_log_id=int(usage_id),
-                        user_id=self.owner,
-                        model_ref=ref,
-                        uncached_input_tokens=uncached_input_tokens,
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                        output_tokens=output_tokens,
-                    )
-                except Exception:
+                    if isinstance(held_stream, int) and succeeded:
+                        await offload(
+                            settle_hold,
+                            self.services.db,
+                            held_stream,
+                            usage_payload,
+                            int(usage_id),
+                        )
+                    elif isinstance(held_stream, int):
+                        await offload(release_hold, self.services.db, held_stream)
+                    else:
+                        await offload(
+                            settle_usage,
+                            self.services.db,
+                            usage_log_id=int(usage_id),
+                            user_id=self.owner,
+                            model_ref=ref,
+                            uncached_input_tokens=uncached_input_tokens,
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            output_tokens=output_tokens,
+                        )
+                except Exception as exc:
+                    if isinstance(held_stream, int):
+                        await offload(
+                            mark_settlement_failed,
+                            self.services.db,
+                            held_stream,
+                            usage=usage_payload,
+                            error=str(exc),
+                        )
                     logger.error(
                         "credit settlement failed user_id=%s usage_log_id=%s model=%s",
                         self.owner,

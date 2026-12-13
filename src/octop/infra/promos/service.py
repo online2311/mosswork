@@ -437,7 +437,7 @@ class PromoService:
     ) -> dict[str, Any]:
         ts = now if now is not None else now_ts()
         with self._db.transaction() as conn:
-            voucher = self._lock_voucher(conn, "voucher_code", voucher_code.strip())
+            voucher = self._lock_voucher(conn, "voucher_code", voucher_code.strip().upper())
             campaign = self._lock_campaign(conn, int(voucher["campaign_id"]))
             status = str(voucher["status"])
             self._reject_dead(status)
@@ -668,16 +668,24 @@ class PromoService:
         taken = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
         if taken is not None:
             username = f"u_{phone}_{_token(4, _CODE_ALPHABET).lower()}"
-        user_id = self._users.create_in_transaction(
-            conn,
-            username=username,
-            password_hash=None,
-            role=role or EXTERNAL_EVENT_ROLE,
-            display_name=display_name or f"手机用户{phone[-4:]}",
-            locale="zh",
-            phone=phone,
-            permissions=[],
-        )
+        try:
+            user_id = self._users.create_in_transaction(
+                conn,
+                username=username,
+                password_hash=None,
+                role=role or EXTERNAL_EVENT_ROLE,
+                display_name=display_name or f"手机用户{phone[-4:]}",
+                locale="zh",
+                phone=phone,
+                permissions=[],
+            )
+        except Exception as exc:
+            message = str(exc).lower()
+            if "idx_users_phone_unique" in message or "users.phone" in message:
+                existing = conn.execute("SELECT id FROM users WHERE phone = ?", (phone,)).fetchone()
+                if existing is not None:
+                    return int(existing["id"]), False
+            raise
         return user_id, True
 
     def _assert_claim_limit(

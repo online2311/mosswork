@@ -10,8 +10,8 @@ import json
 from typing import Any
 
 from octop.infra.company_runtime.service import CompanyRuntimeService, denied
-from octop.infra.credits.billing import settle_plugin_call
 from octop.infra.credits.guards import assert_plugin_allowed
+from octop.infra.credits.holds import begin_plugin_hold, release_hold, settle_hold
 from octop.infra.db.repos.company_runtime import encode
 from octop.infra.users.capabilities import SEARCH_CAPABILITY, STT_CAPABILITY, TTS_CAPABILITY
 from octop.infra.utils.asyncio import offload
@@ -34,36 +34,48 @@ async def search(svc: CompanyRuntimeService, task_id: str, body: dict[str, Any])
     if not available:
         raise denied("company_web_search_service_unavailable", 503)
     # Registry order prefers configured company providers over the public fallback.
+    hold_id = await offload(begin_plugin_hold, svc.services.db, svc.owner, "web_search", 1)
     try:
         result = await asyncio.wait_for(available[0].ainvoke({"query": body["query"]}), 90)
     except Exception as exc:
+        if hold_id is not None:
+            await offload(release_hold, svc.services.db, hold_id)
         raise denied("company_web_search_failed", 502) from exc
-    await offload(settle_plugin_call, svc.services.db, user_id=svc.owner, plugin="web_search")
+    if hold_id is not None:
+        await offload(settle_hold, svc.services.db, hold_id, {"units": 1})
     return {"content": str(result)[:40000], "provider": available[0].name}
 
 
 async def transcribe(
     svc: CompanyRuntimeService, task_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:
-    await offload(assert_plugin_allowed, svc.services.db, svc.owner, "voice")
+    await offload(assert_plugin_allowed, svc.services.db, svc.owner, "asr")
     await svc.require_capability(task_id, STT_CAPABILITY)
+    hold_id = await offload(begin_plugin_hold, svc.services.db, svc.owner, "asr", 1)
     try:
         data = base64.b64decode(body["audio_base64"], validate=True)
     except (ValueError, binascii.Error) as exc:
         raise denied("company_speech_input_invalid", 422) from exc
     if not data or len(data) > 25 * 1024 * 1024:
         raise denied("company_speech_input_invalid", 422)
-    result = await voice(svc).transcribe(
-        data, mime=body["media_type"], language=body.get("language", "zh-CN")
-    )
-    await offload(settle_plugin_call, svc.services.db, user_id=svc.owner, plugin="voice")
+    try:
+        result = await voice(svc).transcribe(
+            data, mime=body["media_type"], language=body.get("language", "zh-CN")
+        )
+    except Exception:
+        if hold_id is not None:
+            await offload(release_hold, svc.services.db, hold_id)
+        raise
+    if hold_id is not None:
+        await offload(settle_hold, svc.services.db, hold_id, {"units": 1})
     return {"text": result.text, "confidence": result.confidence}
 
 
 async def synthesize(
     svc: CompanyRuntimeService, task_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:
-    await offload(assert_plugin_allowed, svc.services.db, svc.owner, "voice")
+    await offload(assert_plugin_allowed, svc.services.db, svc.owner, "tts")
+    hold_id = await offload(begin_plugin_hold, svc.services.db, svc.owner, "tts", 1)
     task = await svc.require_capability(task_id, TTS_CAPABILITY)
     agent = await svc.media_agent(task["agent_id"])
     operation = body["operation_id"]
@@ -74,6 +86,8 @@ async def synthesize(
         hashlib.sha256(encode({**body, "kind": "speech"}).encode()).hexdigest(),
     )
     if old:
+        if hold_id is not None:
+            await offload(release_hold, svc.services.db, hold_id)
         if old["status"] == "failed":
             raise denied(json.loads(old["result_json"])["reason"], 502)
         if old["status"] != "completed":
@@ -107,9 +121,12 @@ async def synthesize(
                 }
             ],
         }
-        await offload(settle_plugin_call, svc.services.db, user_id=svc.owner, plugin="voice")
+        if hold_id is not None:
+            await offload(settle_hold, svc.services.db, hold_id, {"units": 1})
         await offload(svc.repo.finish_operation, task_id, operation, result)
         return result
     except Exception as exc:
+        if hold_id is not None:
+            await offload(release_hold, svc.services.db, hold_id)
         await offload(svc.repo.fail_operation, task_id, operation, "company_text_to_speech_failed")
         raise denied("company_text_to_speech_failed", 502) from exc

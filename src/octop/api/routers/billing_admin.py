@@ -1,0 +1,509 @@
+"""Operator wallet, recharge, refund, card, and pricing surfaces."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import APIRouter, Depends, Header, Query
+from pydantic import BaseModel, Field
+
+from octop.api.deps import get_server, require_admin, require_permission
+from octop.infra.credits.billing import format_cny, list_pricing, lookup_pricing
+from octop.infra.credits.cards import CardService
+from octop.infra.credits.recharge import RechargeService
+from octop.infra.db.repos._base import now_ts
+from octop.infra.errors import ErrorCode, MossworkError
+from octop.infra.users.identity import User
+
+router = APIRouter()
+
+
+def _pepper(server: Any) -> bytes:
+    secret = server.services.secret_repo.get("prepaid_card.pin_pepper")
+    if secret:
+        return secret
+    jwt = server.services.secret_repo.get("jwt") or b"mosswork-card"
+    import hashlib
+    import hmac
+
+    return hmac.new(jwt, b"prepaid-card-v1", hashlib.sha256).digest()
+
+
+def _cards(server: Any) -> CardService:
+    return CardService(server.services.db, pepper=_pepper(server))
+
+
+def _recharge(server: Any) -> RechargeService:
+    return RechargeService(server.services.db)
+
+
+class FreezeBody(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)
+
+
+class OfflineOrderBody(BaseModel):
+    user_id: int
+    principal_cny: str
+    paid_cny: str
+    method: str
+    payment_ref: str
+    payer_name: str
+    proof_file_ids: list[str] = Field(min_length=1)
+    bonus_cny: str = "0"
+    bonus_valid_days: int = 365
+    note: str = ""
+    idempotency_key: str
+
+
+class RefundBody(BaseModel):
+    amount_cny: str
+    reason: str = Field(min_length=5)
+    idempotency_key: str
+    payout_method: str = "offline"
+    identity_verified: bool = False
+    payee_name: str = ""
+
+
+class CardBatchBody(BaseModel):
+    face_value_cny: str
+    sale_price_cny: str
+    quantity: int = Field(ge=1, le=100000)
+    brand_code: str = Field(min_length=4, max_length=4)
+    sales_channel: str = "direct"
+    redeem_window_days: int = 1095
+    bonus_cny: str = "0"
+
+
+class StockOutBody(BaseModel):
+    card_no_from: str
+    card_no_to: str
+    receiver: str
+    amount_received_cny: str = "0"
+    approver_id: int | None = None
+
+
+def _micro(value: str) -> int:
+    from octop.infra.credits.billing import cny_to_micro
+
+    return cny_to_micro(value)
+
+
+@router.get("/wallets", summary="Search wallets")
+async def search_wallets(
+    q: str = Query(min_length=1),
+    _user: User = Depends(require_permission("billing.view")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    with server.services.db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT u.id, u.username, u.phone
+            FROM users u
+            LEFT JOIN recharge_orders o ON o.user_id = u.id
+            LEFT JOIN promo_vouchers v ON v.claimed_by_user_id = u.id
+            WHERE CAST(u.id AS TEXT) = ?
+               OR u.phone = ?
+               OR o.payment_ref = ?
+               OR o.order_no = ?
+               OR v.voucher_code = ?
+               OR v.qr_token = ?
+            GROUP BY u.id
+            LIMIT 20
+            """,
+            (q, q, q, q, q.upper(), q),
+        ).fetchall()
+    return {
+        "items": [
+            {
+                "user_id": int(row["id"]),
+                "username": str(row["username"]),
+                "phone_masked": _mask(row["phone"]),
+            }
+            for row in rows
+        ]
+    }
+
+
+def _mask(phone: Any) -> str | None:
+    if phone is None:
+        return None
+    text = str(phone)
+    if len(text) < 7:
+        return text
+    return f"{text[:3]}****{text[-4:]}"
+
+
+@router.get("/wallets/{user_id}", summary="Wallet 360 view")
+async def wallet_detail(
+    user_id: int,
+    _user: User = Depends(require_permission("billing.view")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.billing import wallet_summary
+
+    summary = wallet_summary(server.services.db, user_id)
+    orders = _recharge(server).list_user_orders(user_id)
+    return {"summary": summary, "recharge_orders": orders}
+
+
+@router.post("/wallets/{user_id}/freeze", summary="Freeze a wallet")
+async def freeze_wallet(
+    user_id: int,
+    body: FreezeBody,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+) -> dict[str, str]:
+    _set_frozen(server, user_id, True, body.reason, user.id)
+    return {"status": "frozen"}
+
+
+@router.post("/wallets/{user_id}/unfreeze", summary="Unfreeze a wallet")
+async def unfreeze_wallet(
+    user_id: int,
+    body: FreezeBody,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+) -> dict[str, str]:
+    _set_frozen(server, user_id, False, body.reason, user.id)
+    return {"status": "active"}
+
+
+def _set_frozen(server: Any, user_id: int, frozen: bool, reason: str, actor_id: int) -> None:
+    from octop.infra.credits.billing import lock_account
+
+    ts = now_ts()
+    with server.services.db.transaction() as conn:
+        lock_account(conn, user_id, ts, server.services.db.dialect)
+        if frozen:
+            conn.execute(
+                """
+                UPDATE credit_accounts
+                SET status = 'frozen', frozen_reason = ?, frozen_at = ?, frozen_by = ?, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (reason, ts, actor_id, ts, user_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE credit_accounts
+                SET status = 'active', frozen_reason = NULL, frozen_at = NULL, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (ts, user_id),
+            )
+
+
+@router.post("/recharge-orders", summary="Create an offline recharge order")
+async def create_offline(
+    body: OfflineOrderBody,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict[str, Any]:
+    return _recharge(server).create_offline(
+        user_id=body.user_id,
+        principal_micro=_micro(body.principal_cny),
+        paid_micro=_micro(body.paid_cny),
+        method=body.method,
+        payment_ref=body.payment_ref,
+        payer_name=body.payer_name,
+        proof_file_ids=body.proof_file_ids,
+        idempotency_key=idempotency_key or body.idempotency_key,
+        actor_id=user.id,
+        bonus_micro=_micro(body.bonus_cny),
+        bonus_valid_days=body.bonus_valid_days,
+        note=body.note,
+    )
+
+
+@router.post("/recharge-orders/{order_id}/confirm-paid", summary="Confirm an offline payment")
+async def confirm_paid(
+    order_id: int,
+    user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _recharge(server).confirm_paid(order_id, actor_id=user.id)
+
+
+@router.post("/recharge-orders/{order_id}/void", summary="Void an uncredited recharge order")
+async def void_order(
+    order_id: int,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _recharge(server).void(order_id, actor_id=user.id)
+
+
+@router.post("/recharge-orders/{order_id}/refunds", summary="Request a refund")
+async def create_refund(
+    order_id: int,
+    body: RefundBody,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _recharge(server).request_refund(
+        order_id,
+        amount_micro=_micro(body.amount_cny),
+        reason=body.reason,
+        actor_id=user.id,
+        idempotency_key=body.idempotency_key,
+        payout_method=body.payout_method,
+        identity_verified=body.identity_verified,
+        payee_name=body.payee_name,
+    )
+
+
+@router.post("/refunds/{refund_id}/approve", summary="Approve a refund")
+async def approve_refund(
+    refund_id: int,
+    user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _recharge(server).approve_refund(refund_id, actor_id=user.id)
+
+
+@router.post("/refunds/{refund_id}/reject", summary="Reject a refund")
+async def reject_refund(
+    refund_id: int,
+    user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _recharge(server).reject_refund(refund_id, actor_id=user.id)
+
+
+class PaidBody(BaseModel):
+    payout_ref: str = Field(min_length=1)
+
+
+@router.post("/refunds/{refund_id}/mark-paid", summary="Record a refund payout")
+async def mark_paid(
+    refund_id: int,
+    body: PaidBody,
+    user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _recharge(server).mark_refund_paid(
+        refund_id, payout_ref=body.payout_ref, actor_id=user.id
+    )
+
+
+class WriteoffBody(BaseModel):
+    amount_cny: str
+    reason: str = Field(min_length=5)
+
+
+@router.post("/wallets/{user_id}/debt/writeoff", summary="Write off debt")
+async def writeoff(
+    user_id: int,
+    body: WriteoffBody,
+    user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, int]:
+    return _recharge(server).writeoff(
+        user_id, amount_micro=_micro(body.amount_cny), reason=body.reason, actor_id=user.id
+    )
+
+
+@router.post("/card-batches", summary="Create a prepaid card batch")
+async def create_cards(
+    body: CardBatchBody,
+    user: User = Depends(require_permission("billing.cards")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _cards(server).create_batch(
+        face_value_micro=_micro(body.face_value_cny),
+        sale_price_micro=_micro(body.sale_price_cny),
+        quantity=body.quantity,
+        brand_code=body.brand_code,
+        sales_channel=body.sales_channel,
+        actor_id=user.id,
+        redeem_window_days=body.redeem_window_days,
+        bonus_micro=_micro(body.bonus_cny),
+    )
+
+
+@router.post("/card-batches/{batch_id}/export", summary="Export a sealed card package")
+async def export_cards(
+    batch_id: int,
+    user: User = Depends(require_permission("billing.cards")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _cards(server).export_batch(batch_id, actor_id=user.id)
+
+
+@router.post("/card-batches/{batch_id}/stock-out", summary="Activate a card number range")
+async def stock_out(
+    batch_id: int,
+    body: StockOutBody,
+    user: User = Depends(require_permission("billing.cards")),
+    server: Any = Depends(get_server),
+) -> dict[str, int]:
+    return _cards(server).stock_out(
+        batch_id,
+        card_no_from=body.card_no_from,
+        card_no_to=body.card_no_to,
+        receiver=body.receiver,
+        amount_received_micro=_micro(body.amount_received_cny),
+        actor_id=user.id,
+        approver_id=body.approver_id,
+    )
+
+
+@router.post("/cards/{card_no}/freeze", summary="Freeze a prepaid card")
+async def freeze_card(
+    card_no: str,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+) -> dict[str, str]:
+    return _cards(server).set_status(card_no, "frozen", actor_id=user.id)
+
+
+@router.post("/cards/{card_no}/unfreeze", summary="Unfreeze a prepaid card")
+async def unfreeze_card(
+    card_no: str,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+) -> dict[str, str]:
+    return _cards(server).set_status(card_no, "active", actor_id=user.id)
+
+
+@router.post("/cards/{card_no}/void", summary="Void a prepaid card")
+async def void_card(
+    card_no: str,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+) -> dict[str, str]:
+    return _cards(server).set_status(card_no, "voided", actor_id=user.id)
+
+
+@router.post("/cards/{card_no}/replace", summary="Replace an expired or frozen card")
+async def replace_card(
+    card_no: str,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+) -> dict[str, str]:
+    return _cards(server).replace_card(card_no, actor_id=user.id)
+
+
+@router.get("/cards", summary="Look up prepaid cards without revealing PINs")
+async def list_cards(
+    q: str = Query(default=""),
+    _user: User = Depends(require_permission("billing.view")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    with server.services.db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT card_no, status, batch_id, redeemed_by_user_id
+            FROM prepaid_cards
+            WHERE card_no = ? OR CAST(batch_id AS TEXT) = ? OR CAST(redeemed_by_user_id AS TEXT) = ?
+            LIMIT 50
+            """,
+            (q, q, q),
+        ).fetchall()
+    return {
+        "items": [
+            {
+                "card_no": str(row["card_no"]),
+                "status": str(row["status"]),
+                "batch_id": int(row["batch_id"]),
+                "redeemed_by_user_id": row["redeemed_by_user_id"],
+            }
+            for row in rows
+        ]
+    }
+
+
+@router.get("/finance/unsettled-usage", summary="List holds waiting for settlement")
+async def unsettled(
+    _user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    with server.services.db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, user_id, model_ref, amount_micro_cny, status, retry_count, last_error, usage_log_id
+            FROM credit_holds
+            WHERE status = 'settlement_failed'
+            ORDER BY created_at ASC
+            LIMIT 200
+            """
+        ).fetchall()
+    return {
+        "items": [
+            {
+                "id": int(row["id"]),
+                "user_id": int(row["user_id"]),
+                "model_ref": str(row["model_ref"]),
+                "amount_cny": format_cny(int(row["amount_micro_cny"])),
+                "status": str(row["status"]),
+                "retry_count": int(row["retry_count"]),
+                "last_error": row["last_error"],
+                "usage_log_id": row["usage_log_id"],
+            }
+            for row in rows
+        ]
+    }
+
+
+class RetryBody(BaseModel):
+    hold_ids: list[int] = Field(default_factory=list)
+
+
+@router.post("/finance/unsettled-usage/retry", summary="Retry failed hold settlement")
+async def retry_unsettled(
+    body: RetryBody,
+    _user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.holds import retry_failed_holds, settle_hold
+
+    if not body.hold_ids:
+        done = retry_failed_holds(server.services.db)
+        return {"retried": done}
+    done = 0
+    for hold_id in body.hold_ids:
+        try:
+            settle_hold(server.services.db, hold_id, {})
+            done += 1
+        except MossworkError:
+            continue
+    return {"retried": done}
+
+
+@router.get("/pricing/{model_ref}/versions", summary="Price version history")
+async def pricing_versions(
+    model_ref: str,
+    _user: User = Depends(require_admin()),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    items = [item for item in list_pricing(server.services.db) if item["model_ref"] == model_ref]
+    with server.services.db.connect() as conn:
+        current = lookup_pricing(conn, model_ref, now_ts())
+    return {"items": items, "current_id": None if current is None else current.id}
+
+
+@router.get("/finance/summary", summary="Live finance totals for a month")
+async def finance_summary(
+    month: str = Query(pattern=r"^\d{4}-\d{2}$"),
+    _user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    del month
+    with server.services.db.connect() as conn:
+        paid = conn.execute(
+            "SELECT COALESCE(SUM(remaining_micro_cny), 0) AS total FROM credit_grants WHERE bucket = 'paid' AND expired_at IS NULL"
+        ).fetchone()
+        debt = conn.execute(
+            "SELECT COALESCE(SUM(debt_micro_cny), 0) AS total FROM credit_accounts"
+        ).fetchone()
+    return {
+        "prepaid_liability_cny": format_cny(int(paid["total"])),
+        "debt_cny": format_cny(int(debt["total"])),
+    }
+
+
+_ = json
+_ = ErrorCode
