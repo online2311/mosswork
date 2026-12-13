@@ -93,6 +93,16 @@ type ReconcileBucket = {
   error_micro_cny: number;
 };
 
+type CardRevenue = {
+  recognized_sale_micro_cny?: number;
+  deferred_sale_micro_cny?: number;
+  unredeemed_face_micro_cny?: number;
+  discount_micro_cny?: number;
+  reversal_sale_micro_cny?: number;
+  unredeemed_count?: number;
+  redeemed_count?: number;
+};
+
 type ReconcileReport = {
   conservation_ok?: boolean;
   conservation_error_micro_cny?: number;
@@ -103,7 +113,28 @@ type ReconcileReport = {
   debt_side_error_micro_cny?: number;
   global_conservation_error_micro_cny?: number;
   buckets?: Record<string, ReconcileBucket>;
+  card_revenue?: CardRevenue;
 };
+
+/** Same 2-decimal yuan shape as the server `format_cny` (1 CNY = 1_000_000 micro). */
+function formatMicroCny(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  const sign = value < 0 ? "-" : "";
+  const whole = Math.abs(Math.trunc(value));
+  const yuan = Math.trunc(whole / 1_000_000);
+  const cents = Math.trunc((whole % 1_000_000) / 10_000);
+  return `¥${sign}${yuan}.${String(cents).padStart(2, "0")}`;
+}
+
+function accountStatusLabel(status: string | undefined): string {
+  if (status === "active") return "正常";
+  if (status === "frozen") return "已冻结";
+  if (status === "closed") return "已关闭";
+  if (!status) return "—";
+  return "未知";
+}
+
+const nowrap = { whiteSpace: "nowrap" as const };
 
 export default function AdminBillingPage() {
   const { t } = useTranslation();
@@ -139,6 +170,7 @@ export default function AdminBillingPage() {
     null,
   );
   const [returnCard, setReturnCard] = useState<string | null>(null);
+  const [writeoffOpen, setWriteoffOpen] = useState(false);
   const timeZone = useServerTimezone();
 
   function loadOrders() {
@@ -247,7 +279,7 @@ export default function AdminBillingPage() {
                   ¥{walletDetail?.summary?.available_cny ?? "--"}
                 </Descriptions.Item>
                 <Descriptions.Item label="账户状态">
-                  {walletDetail?.summary?.account_status ?? "--"}
+                  {accountStatusLabel(walletDetail?.summary?.account_status)}
                 </Descriptions.Item>
                 <Descriptions.Item label="预占">
                   {walletDetail?.summary?.reserved_micro_cny ?? 0}
@@ -588,7 +620,11 @@ export default function AdminBillingPage() {
       label: "未结算",
       children: (
         <Card>
+          <Button type="primary" onClick={() => setWriteoffOpen(true)}>
+            人工核销
+          </Button>
           <Table
+            style={{ marginTop: 16 }}
             rowKey={(row) => String(row.id)}
             dataSource={holds}
             pagination={false}
@@ -598,32 +634,6 @@ export default function AdminBillingPage() {
               { title: "错误", dataIndex: "last_error" },
             ]}
           />
-          <Form
-            style={{ marginTop: 16 }}
-            layout="inline"
-            onFinish={async (values: { hold_id: string; reason: string }) => {
-              try {
-                await request(
-                  `/admin/finance/holds/${values.hold_id}/writeoff`,
-                  {
-                    method: "POST",
-                    body: JSON.stringify({ reason: values.reason }),
-                  },
-                );
-                message.success("已核销");
-              } catch (exc) {
-                message.error(apiErrorMessage(exc, "核销失败"));
-              }
-            }}
-          >
-            <Form.Item name="hold_id" rules={[{ required: true }]}>
-              <Input placeholder="Hold ID" />
-            </Form.Item>
-            <Form.Item name="reason" rules={[{ required: true }]}>
-              <Input placeholder="核销原因" />
-            </Form.Item>
-            <Button htmlType="submit">人工核销</Button>
-          </Form>
         </Card>
       ),
     },
@@ -643,6 +653,7 @@ export default function AdminBillingPage() {
             rowKey="id"
             dataSource={prices}
             pagination={false}
+            scroll={{ x: "max-content" }}
             onRow={(row) => ({
               onClick: () => {
                 pricingForm.setFieldsValue({
@@ -661,45 +672,75 @@ export default function AdminBillingPage() {
             })}
             columns={[
               {
-                title: "类型",
+                title: <span style={nowrap}>类型</span>,
                 dataIndex: "model_ref",
-                width: 88,
-                render: (value: string) => (
-                  <span style={{ whiteSpace: "nowrap" }}>
-                    {value.startsWith("plugin:") ? "插件" : "模型"}
-                  </span>
-                ),
+                onCell: () => ({ style: nowrap }),
+                render: (value: string) =>
+                  value.startsWith("plugin:") ? "插件" : "模型",
               },
-              { title: "模型 / 插件", dataIndex: "model_ref" },
-              { title: "输入售价", dataIndex: "input_cny_per_1m" },
-              { title: "输出售价", dataIndex: "output_cny_per_1m" },
-              { title: "输入成本", dataIndex: "cost_input_cny_per_1m" },
-              { title: "输出成本", dataIndex: "cost_output_cny_per_1m" },
-              { title: "缓存读售价", dataIndex: "cache_read_cny_per_1m" },
-              { title: "缓存写售价", dataIndex: "cache_write_cny_per_1m" },
               {
-                title: "插件单价",
+                title: <span style={nowrap}>模型 / 插件</span>,
+                dataIndex: "model_ref",
+                onCell: () => ({ style: nowrap }),
+              },
+              {
+                title: <span style={nowrap}>输入售价</span>,
+                dataIndex: "input_cny_per_1m",
+                onCell: () => ({ style: nowrap }),
+              },
+              {
+                title: <span style={nowrap}>输出售价</span>,
+                dataIndex: "output_cny_per_1m",
+                onCell: () => ({ style: nowrap }),
+              },
+              {
+                title: <span style={nowrap}>输入成本</span>,
+                dataIndex: "cost_input_cny_per_1m",
+                onCell: () => ({ style: nowrap }),
+              },
+              {
+                title: <span style={nowrap}>输出成本</span>,
+                dataIndex: "cost_output_cny_per_1m",
+                onCell: () => ({ style: nowrap }),
+              },
+              {
+                title: <span style={nowrap}>缓存读售价</span>,
+                dataIndex: "cache_read_cny_per_1m",
+                onCell: () => ({ style: nowrap }),
+              },
+              {
+                title: <span style={nowrap}>缓存写售价</span>,
+                dataIndex: "cache_write_cny_per_1m",
+                onCell: () => ({ style: nowrap }),
+              },
+              {
+                title: <span style={nowrap}>插件单价</span>,
                 dataIndex: "unit_price_cny",
+                onCell: () => ({ style: nowrap }),
                 render: (value: string | null) => value || "—",
               },
               {
-                title: "插件成本",
+                title: <span style={nowrap}>插件成本</span>,
                 dataIndex: "cost_unit_price_cny",
+                onCell: () => ({ style: nowrap }),
                 render: (value: string | null) => value || "—",
               },
               {
-                title: "预占上限",
+                title: <span style={nowrap}>预占上限</span>,
                 dataIndex: "hold_cap_cny",
+                onCell: () => ({ style: nowrap }),
                 render: (value: string | null) => value || "—",
               },
               {
-                title: "状态",
+                title: <span style={nowrap}>状态</span>,
                 dataIndex: "enabled",
+                onCell: () => ({ style: nowrap }),
                 render: (value: boolean) => (value ? "生效" : "停用"),
               },
               {
-                title: "生效时间",
+                title: <span style={nowrap}>生效时间</span>,
                 dataIndex: "effective_from",
+                onCell: () => ({ style: nowrap }),
                 render: (value: number) =>
                   formatServerDateTime(value, timeZone),
               },
@@ -891,6 +932,36 @@ export default function AdminBillingPage() {
               { title: "误差", dataIndex: "error_micro_cny" },
             ]}
           />
+          <Typography.Title level={5} style={{ marginTop: 24 }}>
+            充值卡收入确认与递延
+          </Typography.Title>
+          <Descriptions size="small" column={2}>
+            <Descriptions.Item label="已确认收入">
+              {formatMicroCny(
+                reconcile?.card_revenue?.recognized_sale_micro_cny,
+              )}
+            </Descriptions.Item>
+            <Descriptions.Item label="未兑递延">
+              {formatMicroCny(reconcile?.card_revenue?.deferred_sale_micro_cny)}
+            </Descriptions.Item>
+            <Descriptions.Item label="未兑面值">
+              {formatMicroCny(
+                reconcile?.card_revenue?.unredeemed_face_micro_cny,
+              )}
+            </Descriptions.Item>
+            <Descriptions.Item label="销售折扣">
+              {formatMicroCny(reconcile?.card_revenue?.discount_micro_cny)}
+            </Descriptions.Item>
+            <Descriptions.Item label="作废冲回">
+              {formatMicroCny(reconcile?.card_revenue?.reversal_sale_micro_cny)}
+            </Descriptions.Item>
+            <Descriptions.Item label="未兑张数">
+              {reconcile?.card_revenue?.unredeemed_count ?? "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="已兑张数">
+              {reconcile?.card_revenue?.redeemed_count ?? "—"}
+            </Descriptions.Item>
+          </Descriptions>
         </Card>
       ),
     },
@@ -1127,12 +1198,7 @@ export default function AdminBillingPage() {
       >
         <Form
           layout="vertical"
-          initialValues={{
-            face_value_cny: "10.00",
-            sale_price_cny: "10.00",
-            quantity: "1",
-            brand_code: "1234",
-          }}
+          initialValues={{}}
           onFinish={async (values: Record<string, string>) => {
             try {
               const created = await request<{ id: number }>(
@@ -1165,28 +1231,28 @@ export default function AdminBillingPage() {
             label="面值"
             rules={[{ required: true, message: "请填写面值" }]}
           >
-            <Input />
+            <Input placeholder="例如 10.00" />
           </Form.Item>
           <Form.Item
             name="sale_price_cny"
             label="售价"
             rules={[{ required: true, message: "请填写售价" }]}
           >
-            <Input />
+            <Input placeholder="例如 10.00" />
           </Form.Item>
           <Form.Item
             name="quantity"
             label="数量"
             rules={[{ required: true, message: "请填写数量" }]}
           >
-            <Input />
+            <Input placeholder="例如 1" />
           </Form.Item>
           <Form.Item
             name="brand_code"
             label="品牌码"
             rules={[{ required: true, message: "请填写 4 位品牌码" }]}
           >
-            <Input />
+            <Input placeholder="例如 AB12" />
           </Form.Item>
           <Button onClick={() => setIssueOpen(false)}>取消</Button>
           <Button htmlType="submit" type="primary" style={{ marginLeft: 8 }}>
@@ -1473,6 +1539,53 @@ export default function AdminBillingPage() {
             <Input />
           </Form.Item>
           <Button onClick={() => setAdjustOpen(false)}>取消</Button>
+          <Button htmlType="submit" type="primary" style={{ marginLeft: 8 }}>
+            确定
+          </Button>
+        </Form>
+      </Modal>
+      <Modal
+        title="人工核销"
+        open={writeoffOpen}
+        onCancel={() => setWriteoffOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          onFinish={(values: { hold_id: string; reason: string }) => {
+            Modal.confirm({
+              title: "确认核销这笔预占？",
+              content: `Hold ${values.hold_id}`,
+              onOk: () =>
+                request(`/admin/finance/holds/${values.hold_id}/writeoff`, {
+                  method: "POST",
+                  body: JSON.stringify({ reason: values.reason }),
+                }).then(() => {
+                  message.success("已核销");
+                  setWriteoffOpen(false);
+                  loadHolds();
+                }),
+            });
+          }}
+        >
+          <Form.Item
+            name="hold_id"
+            label="Hold ID"
+            rules={[{ required: true, message: "请填写 Hold ID" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="reason"
+            label="核销原因"
+            rules={[
+              { required: true, min: 5, message: "请填写至少 5 个字的原因" },
+            ]}
+          >
+            <Input />
+          </Form.Item>
+          <Button onClick={() => setWriteoffOpen(false)}>取消</Button>
           <Button htmlType="submit" type="primary" style={{ marginLeft: 8 }}>
             确定
           </Button>
