@@ -92,7 +92,7 @@ def test_schema_defaults_and_user_delete_is_restricted(tmp_path: Path) -> None:
         auto = conn.execute(
             "SELECT auto_redeem_on_claim FROM promo_campaigns WHERE slug = 'default-switch'"
         ).fetchone()[0]
-    assert version == 41
+    assert version == 45
     assert auto == 1
     detail = _campaign(pool, admin)
     batch = PromoService(pool).issue_batch(
