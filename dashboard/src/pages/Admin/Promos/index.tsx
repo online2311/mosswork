@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import {
@@ -37,9 +37,12 @@ type Campaign = {
   id: number;
   slug: string;
   name: string;
+  subtitle?: string | null;
   status: string;
   amount_cny: string;
   auto_redeem_on_claim: boolean;
+  grant_model_refs?: string[];
+  max_claims_per_user?: number;
   consumed_cny?: string;
   counts?: Record<string, number>;
 };
@@ -157,6 +160,8 @@ export default function AdminPromosPage() {
   const [vouchers, setVouchers] = useState<Voucher[]>([]);
   const [voucherTick, setVoucherTick] = useState(0);
   const [revokeTarget, setRevokeTarget] = useState<Voucher | null>(null);
+  const [editTarget, setEditTarget] = useState<Campaign | null>(null);
+  const pickedCampaign = useRef(false);
 
   const fail = useCallback(
     (exc: unknown, fallback: string) => {
@@ -244,7 +249,77 @@ export default function AdminPromosPage() {
     );
   }, [activeTab, fail, loadOverview, t]);
 
+  useEffect(() => {
+    if (pickedCampaign.current || campaigns.length === 0) return;
+    pickedCampaign.current = true;
+    setSelected((current) => {
+      if (current != null) return current;
+      const running = campaigns.find((row) => row.status === "active");
+      return (running ?? campaigns[0]).id;
+    });
+  }, [campaigns]);
+
   const selectedCampaign = campaigns.find((row) => row.id === selected) ?? null;
+  const priceByRef = useMemo(() => {
+    const map = new Map<string, PricingRow>();
+    for (const row of prices) map.set(row.model_ref, row);
+    return map;
+  }, [prices]);
+
+  const statusOptions = [
+    { value: "draft", label: t("promos.statusDraft") },
+    { value: "active", label: t("promos.statusActive") },
+    { value: "paused", label: t("promos.statusPaused") },
+    { value: "ended", label: t("promos.statusEnded") },
+  ];
+
+  const patchCampaign = async (id: number, body: Record<string, unknown>) => {
+    await request(`/admin/promos/campaigns/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+    message.success(t("promos.updated"));
+    await reload();
+  };
+
+  const confirmStatus = (
+    campaign: Campaign,
+    status: "active" | "paused" | "ended",
+  ) => {
+    const title =
+      status === "ended"
+        ? t("promos.endTitle")
+        : status === "paused"
+        ? t("promos.pauseTitle")
+        : t("promos.resumeTitle");
+    const content =
+      status === "ended"
+        ? t("promos.endConfirm", { name: campaign.name })
+        : status === "paused"
+        ? t("promos.pauseConfirm", { name: campaign.name })
+        : t("promos.resumeConfirm", { name: campaign.name });
+    const okText =
+      status === "ended"
+        ? t("promos.end")
+        : status === "paused"
+        ? t("promos.pause")
+        : t("promos.resume");
+    Modal.confirm({
+      title,
+      content,
+      okText,
+      cancelText: t("common.cancel"),
+      okButtonProps: status === "ended" ? { danger: true } : undefined,
+      onOk: async () => {
+        try {
+          await patchCampaign(campaign.id, { status });
+        } catch (exc) {
+          fail(exc, t("promos.updateFailed"));
+          throw exc;
+        }
+      },
+    });
+  };
 
   const statusLabel = (status: string) => {
     if (status === "active") return t("promos.statusActive");
@@ -398,6 +473,26 @@ export default function AdminPromosPage() {
             {t("promos.selectedHint", { name: selectedCampaign.name })}
           </Typography.Text>
           <div className={styles.actions}>
+            <Button onClick={() => setEditTarget(selectedCampaign)}>
+              {t("promos.edit")}
+            </Button>
+            {selectedCampaign.status === "active" ? (
+              <Button onClick={() => confirmStatus(selectedCampaign, "paused")}>
+                {t("promos.pause")}
+              </Button>
+            ) : selectedCampaign.status === "ended" ? null : (
+              <Button onClick={() => confirmStatus(selectedCampaign, "active")}>
+                {t("promos.resume")}
+              </Button>
+            )}
+            {selectedCampaign.status !== "ended" ? (
+              <Button
+                danger
+                onClick={() => confirmStatus(selectedCampaign, "ended")}
+              >
+                {t("promos.end")}
+              </Button>
+            ) : null}
             <Button onClick={() => setBatchOpen(true)}>
               {t("promos.batch")}
             </Button>
@@ -583,6 +678,26 @@ export default function AdminPromosPage() {
             title: t("promos.colName"),
             render: (_value, row: CatalogItem) =>
               [row.provider_name, row.model].filter(Boolean).join(" · ") || "—",
+          },
+          {
+            title: t("promos.pricingColInput"),
+            render: (_value, row: CatalogItem) =>
+              priceByRef.get(row.ref)?.input_cny_per_1m || "—",
+          },
+          {
+            title: t("promos.pricingColCacheRead"),
+            render: (_value, row: CatalogItem) =>
+              priceByRef.get(row.ref)?.cache_read_cny_per_1m || "—",
+          },
+          {
+            title: t("promos.pricingColCacheWrite"),
+            render: (_value, row: CatalogItem) =>
+              priceByRef.get(row.ref)?.cache_write_cny_per_1m || "—",
+          },
+          {
+            title: t("promos.pricingColOutput"),
+            render: (_value, row: CatalogItem) =>
+              priceByRef.get(row.ref)?.output_cny_per_1m || "—",
           },
           {
             title: t("promos.colStatus"),
@@ -835,14 +950,7 @@ export default function AdminPromosPage() {
             />
           </Form.Item>
           <Form.Item name="status" label={t("promos.status")}>
-            <Select
-              options={[
-                { value: "draft", label: t("promos.statusDraft") },
-                { value: "active", label: t("promos.statusActive") },
-                { value: "paused", label: t("promos.statusPaused") },
-                { value: "ended", label: t("promos.statusEnded") },
-              ]}
-            />
+            <Select options={statusOptions} />
           </Form.Item>
           <Form.Item
             name="auto_redeem_on_claim"
@@ -860,6 +968,82 @@ export default function AdminPromosPage() {
             </Button>
           </Space>
         </Form>
+      </Modal>
+      <Modal
+        title={t("promos.editTitle")}
+        open={editTarget != null}
+        onCancel={() => setEditTarget(null)}
+        footer={null}
+        destroyOnClose
+      >
+        {editTarget ? (
+          <Form
+            layout="vertical"
+            initialValues={{
+              name: editTarget.name,
+              subtitle: editTarget.subtitle ?? "",
+              status: editTarget.status,
+              grant_model_refs: editTarget.grant_model_refs ?? [],
+              max_claims_per_user: editTarget.max_claims_per_user ?? 1,
+            }}
+            onFinish={(values: {
+              name: string;
+              subtitle?: string;
+              status: string;
+              grant_model_refs?: string[];
+              max_claims_per_user: number;
+            }) => {
+              const id = editTarget.id;
+              void patchCampaign(id, {
+                name: values.name,
+                subtitle: values.subtitle ?? "",
+                status: values.status,
+                grant_model_refs: values.grant_model_refs ?? [],
+                max_claims_per_user: values.max_claims_per_user,
+              })
+                .then(() => setEditTarget(null))
+                .catch((exc: unknown) => fail(exc, t("promos.updateFailed")));
+            }}
+          >
+            <Form.Item
+              name="name"
+              label={t("promos.name")}
+              rules={[{ required: true }]}
+            >
+              <Input />
+            </Form.Item>
+            <Form.Item name="subtitle" label={t("promos.subtitle")}>
+              <Input />
+            </Form.Item>
+            <Form.Item name="status" label={t("promos.status")}>
+              <Select options={statusOptions} />
+            </Form.Item>
+            <Form.Item
+              name="max_claims_per_user"
+              label={t("promos.maxClaims")}
+              rules={[{ required: true }]}
+            >
+              <InputNumber min={1} style={{ width: "100%" }} />
+            </Form.Item>
+            <Form.Item name="grant_model_refs" label={t("promos.grantModels")}>
+              <Select
+                mode="multiple"
+                options={catalog.map((item) => ({
+                  value: item.ref,
+                  label: item.ref,
+                }))}
+              />
+            </Form.Item>
+            <Space>
+              <Button onClick={() => setEditTarget(null)}>
+                {t("common.cancel")}
+              </Button>
+              <Button htmlType="submit" type="primary">
+                {t("promos.edit")}
+              </Button>
+            </Space>
+          </Form>
+        ) : null}
       </Modal>
       <Modal
         title={t("promos.batchTitle")}
