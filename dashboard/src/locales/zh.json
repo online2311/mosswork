@@ -6797,6 +6797,18 @@
     },
     "menuHint": "↑↓ 选择 · Enter 确认 · Esc 关闭"
   },
+  "billingAdmin": {
+    "tabs": {
+      "wallets": "钱包",
+      "orders": "充值单",
+      "cards": "充值卡",
+      "holds": "未结算",
+      "pricing": "计价",
+      "reconcile": "对账"
+    },
+    "pricingHint": "这里维护对话和插件的售价、成本、缓存读写价和预占上限，按实际调用结算。活动额度里的「模型计价」只决定礼卡能用于哪些模型，不改这里的单价。",
+    "reconcileHint": "这里是钱包三口径：paid / bonus / promo / comp 分桶、欠款侧和全局守恒。活动额度里的「对账看板」只统计某一活动的礼卡发放与核销，两边口径不同，不要混用。"
+  },
   "pageShell": {
     "experts": {
       "title": "专家",
@@ -6893,6 +6905,14 @@
     "adminPromos": {
       "title": "活动与额度",
       "subtitle": "管理礼卡活动、对账、模型计价和短信"
+    },
+    "wallet": {
+      "title": "钱包",
+      "subtitle": "查看余额、在线充值、兑换充值卡和月账单"
+    },
+    "adminBilling": {
+      "title": "钱包与财务",
+      "subtitle": "管理用户钱包、充值单、充值卡和模型售价。活动礼卡的发放与核销仍在「活动额度」"
     },
     "adminUpdates": {
       "title": "应用更新",

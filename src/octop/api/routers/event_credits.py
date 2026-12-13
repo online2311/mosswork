@@ -391,8 +391,9 @@ async def mock_pay(
 
     if not mock_enabled():
         raise MossworkError(ErrorCode.FORBIDDEN, "mock payments are disabled", status=403)
+    service = RechargeService(server.services.db)
+    order = service.get_user_order(user.id, order_no)
     record_mock_channel_paid(server.services.db, order_no)
-    order = RechargeService(server.services.db).get_user_order(user.id, order_no)
     secret = mock_secret(server.services.secret_repo)
     body = json.dumps(
         {

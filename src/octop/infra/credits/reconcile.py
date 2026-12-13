@@ -10,6 +10,7 @@ from typing import Any
 from openpyxl import Workbook
 
 from octop.infra.credits.billing import format_cny
+from octop.infra.credits.cards import card_revenue_summary
 from octop.infra.db.pool import DatabasePool
 from octop.infra.errors import ErrorCode, MossworkError
 
@@ -282,6 +283,7 @@ def reconciliation_overview(
         counts[str(row["status"])] = int(row["n"])
     issued = sum(counts.values())
     error = delta - remaining + (debt if campaign_id is None else 0)
+    cards = card_revenue_summary(db) if campaign_id is None else {}
     return {
         "campaign_id": campaign_id,
         "campaign_slug": "" if campaign is None else str(campaign["slug"]),
@@ -304,6 +306,7 @@ def reconciliation_overview(
         "expired_count": counts["expired"],
         "revoked_count": counts["revoked"],
         "unclaimed_count": counts["unclaimed"],
+        "card_revenue": cards,
         **_sms_delivery(db),
         "ledger": [
             {

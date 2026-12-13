@@ -57,6 +57,85 @@ def pin_matches(stored: str, card_no: str, pin: str, peppers: dict[str, bytes]) 
     return hmac.compare_digest(stored, hash_pin(card_no, pin, pepper, version))
 
 
+def card_revenue_summary(db: DatabasePool) -> dict[str, int]:
+    """Sale discount and revenue recognition from card face value versus sale price.
+
+    Redeemed cards are recognized. Cards still outstanding stay deferred.
+    Voided cards that were never redeemed are prepaid reversals.
+    """
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.status, c.recharge_order_id,
+                   b.face_value_micro_cny, b.sale_price_micro_cny
+            FROM prepaid_cards c
+            JOIN prepaid_card_batches b ON b.id = c.batch_id
+            """
+        ).fetchall()
+    recognized = deferred_sale = deferred_face = discount = reversal = 0
+    unredeemed = redeemed = 0
+    for row in rows:
+        face = int(row["face_value_micro_cny"])
+        sale = int(row["sale_price_micro_cny"])
+        status = str(row["status"])
+        gap = face - sale
+        if status == "redeemed":
+            recognized += sale
+            discount += gap
+            redeemed += 1
+        elif status == "voided" and row["recharge_order_id"] is None:
+            reversal += sale
+        elif status != "voided":
+            deferred_sale += sale
+            deferred_face += face
+            discount += gap
+            unredeemed += 1
+    return {
+        "recognized_sale_micro_cny": recognized,
+        "deferred_sale_micro_cny": deferred_sale,
+        "unredeemed_face_micro_cny": deferred_face,
+        "discount_micro_cny": discount,
+        "reversal_sale_micro_cny": reversal,
+        "unredeemed_count": unredeemed,
+        "redeemed_count": redeemed,
+    }
+
+
+def _account_name(conn: Any, user_id: int) -> str:
+    row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    if row is None:
+        return ""
+    return str(row["username"]).strip()
+
+
+def _names_match(payee_name: str, account_name: str) -> bool:
+    left = payee_name.strip().casefold()
+    right = account_name.strip().casefold()
+    return bool(left) and left == right
+
+
+def _record_prepaid_reversal(conn: Any, card: Any, batch: Any, actor: str, now: int) -> None:
+    """Write the unearned-sale reversal when an unredeemed card is voided."""
+    if card["recharge_order_id"] is not None:
+        return
+    face = int(batch["face_value_micro_cny"])
+    sale = int(batch["sale_price_micro_cny"])
+    _audit(
+        conn,
+        now,
+        actor,
+        "credits.cards.prepaid_reversal",
+        str(card["card_no"]),
+        {
+            "direction": "reversal",
+            "face_micro_cny": face,
+            "sale_micro_cny": sale,
+            "discount_micro_cny": face - sale,
+            "batch_id": int(card["batch_id"]),
+        },
+    )
+
+
 def _audit(
     conn: Any, now: int, actor: str, action: str, target: str, payload: dict[str, Any]
 ) -> None:
@@ -512,13 +591,23 @@ class CardService:
                 raise MossworkError(
                     ErrorCode.CARD_STATE_INVALID, "cash return is limited to 100 CNY", status=400
                 )
+            account_name = ""
             if status in {"draft", "inactive", "active", "expired", "frozen"}:
                 conn.execute(
                     "UPDATE prepaid_cards SET status = 'voided', updated_at = ? WHERE id = ?",
                     (ts, int(card["id"])),
                 )
+                _record_prepaid_reversal(conn, card, batch, str(actor_id), ts)
                 outcome = "voided"
             elif status == "redeemed" and order_id is not None:
+                owner = card["redeemed_by_user_id"]
+                account_name = _account_name(conn, int(owner)) if owner is not None else ""
+                if not _names_match(payee_name, account_name):
+                    raise MossworkError(
+                        ErrorCode.CARD_STATE_INVALID,
+                        "redeemed principal must return to the same account name",
+                        status=400,
+                    )
                 outcome = "refund_requested"
             else:
                 raise MossworkError(
@@ -532,7 +621,9 @@ class CardService:
                 card_no,
                 {
                     "identity_verified": True,
-                    "payee_name": payee_name,
+                    "payee_name": payee_name.strip(),
+                    "account_name": account_name,
+                    "same_name": outcome == "refund_requested",
                     "payout_method": payout_method,
                     "amount_micro_cny": amount,
                     "invoice_reversal": True,
@@ -684,6 +775,12 @@ class CardService:
                     "UPDATE prepaid_cards SET status = 'voided', updated_at = ? WHERE id = ?",
                     (ts, int(card["id"])),
                 )
+                batch = conn.execute(
+                    "SELECT * FROM prepaid_card_batches WHERE id = ?",
+                    (int(card["batch_id"]),),
+                ).fetchone()
+                if batch is not None:
+                    _record_prepaid_reversal(conn, card, batch, str(actor_id), ts)
             else:
                 raise MossworkError(
                     ErrorCode.CARD_STATE_INVALID, "illegal card transition", status=409

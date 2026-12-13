@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
@@ -28,20 +29,42 @@ def _request_model_ref(request: Any, configured: object) -> str | None:
     return None
 
 
+def _chunk_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    content = getattr(value, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                parts.append(str(part.get("text") or ""))
+        return "".join(parts)
+    return str(value)
+
+
 def _estimate_request_tokens(request: Any) -> tuple[int, int]:
     """Rough prompt size and the caller's max output, used only to size a hold."""
     messages = getattr(request, "messages", None) or []
-    chunks: list[str] = []
-    for message in messages:
-        content = getattr(message, "content", message)
-        if isinstance(content, str):
-            chunks.append(content)
-        elif isinstance(content, list):
-            for part in content:
-                if isinstance(part, str):
-                    chunks.append(part)
-                elif isinstance(part, dict):
-                    chunks.append(str(part.get("text") or ""))
+    chunks: list[str] = [_chunk_text(message) for message in messages]
+    system = getattr(request, "system_message", None)
+    if system is None:
+        system = getattr(request, "system_prompt", None)
+    chunks.append(_chunk_text(system))
+    tools = getattr(request, "tools", None) or []
+    for tool in tools:
+        schema = getattr(tool, "args_schema", None)
+        if schema is None:
+            schema = tool
+        try:
+            chunks.append(json.dumps(schema, default=str, ensure_ascii=False))
+        except TypeError:
+            chunks.append(str(schema))
     prompt_tokens = max(1, len("".join(chunks)) // 4)
     settings = getattr(request, "model_settings", None) or {}
     if not isinstance(settings, dict):

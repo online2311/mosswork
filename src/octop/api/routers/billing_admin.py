@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from octop.api.deps import get_server, require_admin, require_permission
 from octop.infra.credits.billing import format_cny, list_pricing, lookup_pricing
-from octop.infra.credits.cards import CardService, load_card_pepper
+from octop.infra.credits.cards import CardService, card_revenue_summary, load_card_pepper
 from octop.infra.credits.recharge import RechargeService
 from octop.infra.db.repos._base import now_ts
 from octop.infra.errors import ErrorCode, MossworkError
@@ -33,7 +33,7 @@ def _recharge(server: Any) -> RechargeService:
 
 
 class FreezeBody(BaseModel):
-    reason: str = Field(min_length=5, max_length=500)
+    reason: str = Field(default="", max_length=500)
 
 
 class OfflineOrderBody(BaseModel):
@@ -166,6 +166,7 @@ async def unfreeze_wallet(
 def _set_frozen(server: Any, user_id: int, frozen: bool, reason: str, actor_id: int) -> None:
     from octop.infra.credits.billing import lock_account
 
+    text = reason.strip() or ("operator freeze" if frozen else "operator unfreeze")
     ts = now_ts()
     with server.services.db.transaction() as conn:
         lock_account(conn, user_id, ts, server.services.db.dialect)
@@ -176,7 +177,7 @@ def _set_frozen(server: Any, user_id: int, frozen: bool, reason: str, actor_id: 
                 SET status = 'frozen', frozen_reason = ?, frozen_at = ?, frozen_by = ?, updated_at = ?
                 WHERE user_id = ?
                 """,
-                (reason, ts, actor_id, ts, user_id),
+                (text, ts, actor_id, ts, user_id),
             )
         else:
             conn.execute(
@@ -524,15 +525,26 @@ async def list_cards(
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     with server.services.db.connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT card_no, status, batch_id, redeemed_by_user_id
-            FROM prepaid_cards
-            WHERE card_no = ? OR CAST(batch_id AS TEXT) = ? OR CAST(redeemed_by_user_id AS TEXT) = ?
-            LIMIT 50
-            """,
-            (q, q, q),
-        ).fetchall()
+        if q.strip():
+            rows = conn.execute(
+                """
+                SELECT card_no, status, batch_id, redeemed_by_user_id
+                FROM prepaid_cards
+                WHERE card_no = ? OR CAST(batch_id AS TEXT) = ? OR CAST(redeemed_by_user_id AS TEXT) = ?
+                ORDER BY id DESC
+                LIMIT 50
+                """,
+                (q, q, q),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT card_no, status, batch_id, redeemed_by_user_id
+                FROM prepaid_cards
+                ORDER BY id DESC
+                LIMIT 50
+                """
+            ).fetchall()
     return {
         "items": [
             {
@@ -670,12 +682,20 @@ async def finance_summary(
             """,
             (start, end),
         ).fetchone()
+    cards = card_revenue_summary(server.services.db)
     return {
         "month": month,
         "prepaid_liability_cny": format_cny(int(paid["total"])),
         "debt_cny": format_cny(int(debt["total"])),
         "recharged_cny": format_cny(int(recharged["total"])),
         "consumed_cny": format_cny(int(consumed["total"])),
+        "card_recognized_cny": format_cny(cards["recognized_sale_micro_cny"]),
+        "card_deferred_cny": format_cny(cards["deferred_sale_micro_cny"]),
+        "card_discount_cny": format_cny(cards["discount_micro_cny"]),
+        "card_unredeemed_face_cny": format_cny(cards["unredeemed_face_micro_cny"]),
+        "card_reversal_cny": format_cny(cards["reversal_sale_micro_cny"]),
+        "card_unredeemed_count": cards["unredeemed_count"],
+        "card_redeemed_count": cards["redeemed_count"],
     }
 
 

@@ -1,5 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useTranslation } from "react-i18next";
 import {
+  Alert,
   Button,
   Card,
   Checkbox,
@@ -8,16 +10,44 @@ import {
   Input,
   Modal,
   Popconfirm,
+  Select,
   Table,
-  Tabs,
   Typography,
 } from "antd";
+import { Clock, Coins, CreditCard, Receipt, Scale, Wallet } from "lucide-react";
+import PageShell from "../../../layouts/PageShell";
+import TabBar, { type TabBarItem } from "../../../components/TabLabel/TabBar";
 import { getApiUrl } from "../../../api/config";
 import { getAuthToken, request } from "../../../api/request";
 import { apiErrorMessage } from "../../../utils/apiError";
 import { message } from "../../../utils/antdMessage";
 import { useServerTimezone } from "../../../hooks/useServerTimezone";
 import { formatServerDateTime } from "../../../utils/formatMessageTime";
+
+type BillingTab =
+  | "wallets"
+  | "orders"
+  | "cards"
+  | "holds"
+  | "pricing"
+  | "reconcile";
+
+const TABS: TabBarItem<BillingTab>[] = [
+  { key: "wallets", labelKey: "billingAdmin.tabs.wallets", icon: Wallet },
+  { key: "orders", labelKey: "billingAdmin.tabs.orders", icon: Receipt },
+  { key: "cards", labelKey: "billingAdmin.tabs.cards", icon: CreditCard },
+  { key: "holds", labelKey: "billingAdmin.tabs.holds", icon: Clock },
+  { key: "pricing", labelKey: "billingAdmin.tabs.pricing", icon: Coins },
+  { key: "reconcile", labelKey: "billingAdmin.tabs.reconcile", icon: Scale },
+];
+
+const OFFLINE_METHODS = [
+  { value: "bank_transfer", label: "银行转账" },
+  { value: "wechat_offline", label: "微信线下" },
+  { value: "alipay_offline", label: "支付宝线下" },
+  { value: "cash", label: "现金" },
+  { value: "agent_on_behalf", label: "代充" },
+];
 
 type WalletHit = {
   user_id: number;
@@ -48,6 +78,8 @@ type PriceRow = {
   output_cny_per_1m: string;
   cost_input_cny_per_1m?: string;
   cost_output_cny_per_1m?: string;
+  cache_read_cny_per_1m?: string;
+  cache_write_cny_per_1m?: string;
   hold_cap_cny?: string | null;
   unit_price_cny?: string | null;
   cost_unit_price_cny?: string | null;
@@ -74,6 +106,8 @@ type ReconcileReport = {
 };
 
 export default function AdminBillingPage() {
+  const { t } = useTranslation();
+  const [tab, setTab] = useState<BillingTab>("wallets");
   const [wallets, setWallets] = useState<WalletHit[]>([]);
   const [selectedUser, setSelectedUser] = useState<number | null>(null);
   const [walletDetail, setWalletDetail] = useState<WalletDetail | null>(null);
@@ -90,6 +124,21 @@ export default function AdminBillingPage() {
   const [payoutRef, setPayoutRef] = useState("");
   const [rejectTarget, setRejectTarget] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState("");
+  const [freezeOpen, setFreezeOpen] = useState<"freeze" | "unfreeze" | null>(
+    null,
+  );
+  const [freezeReason, setFreezeReason] = useState("");
+  const [adjustOpen, setAdjustOpen] = useState(false);
+  const [orderOpen, setOrderOpen] = useState(false);
+  const [refundOpen, setRefundOpen] = useState(false);
+  const [reverseOpen, setReverseOpen] = useState(false);
+  const [issueOpen, setIssueOpen] = useState(false);
+  const [stockOpen, setStockOpen] = useState(false);
+  const [returnOpen, setReturnOpen] = useState(false);
+  const [stockCard, setStockCard] = useState<Record<string, unknown> | null>(
+    null,
+  );
+  const [returnCard, setReturnCard] = useState<string | null>(null);
   const timeZone = useServerTimezone();
 
   function loadOrders() {
@@ -132,979 +181,1138 @@ export default function AdminBillingPage() {
       .catch((exc: unknown) => message.error(apiErrorMessage(exc, "对账失败")));
   }
 
-  useEffect(() => {
-    loadHolds();
-  }, []);
+  function selectTab(key: BillingTab) {
+    setTab(key);
+    if (key === "orders") loadOrders();
+    if (key === "cards") loadCards();
+    if (key === "holds") loadHolds();
+    if (key === "pricing") loadPrices();
+    if (key === "reconcile") loadReconcile();
+  }
 
-  return (
-    <div style={{ padding: 24 }}>
-      <Typography.Title level={3}>钱包与财务</Typography.Title>
-      <Tabs
-        onChange={(key) => {
-          if (key === "orders") loadOrders();
-          if (key === "cards") loadCards();
-          if (key === "holds") loadHolds();
-          if (key === "pricing") loadPrices();
-          if (key === "reconcile") loadReconcile();
-        }}
-        items={[
-          {
-            key: "wallets",
-            label: "钱包",
-            children: (
-              <Card>
-                <Form
-                  layout="inline"
-                  onFinish={async (values: { q: string }) => {
-                    const payload = await request<{ items: WalletHit[] }>(
-                      `/admin/wallets?q=${encodeURIComponent(values.q)}`,
-                    );
-                    setWallets(payload.items);
-                  }}
-                >
-                  <Form.Item name="q" rules={[{ required: true }]}>
-                    <Input placeholder="手机号 / 用户 ID / 流水号" />
-                  </Form.Item>
-                  <Button htmlType="submit" type="primary">
-                    查询
-                  </Button>
-                </Form>
-                <Table
-                  style={{ marginTop: 16 }}
-                  rowKey="user_id"
-                  dataSource={wallets}
-                  pagination={false}
-                  columns={[
-                    { title: "用户", dataIndex: "user_id" },
-                    { title: "账号", dataIndex: "username" },
-                    { title: "手机", dataIndex: "phone_masked" },
-                    {
-                      title: "操作",
-                      render: (_value, row) => (
-                        <Button
-                          onClick={() => {
-                            void request<WalletDetail>(
-                              `/admin/wallets/${row.user_id}`,
-                            ).then((detail) => {
-                              setWalletDetail(detail);
-                              setSelectedUser(row.user_id);
-                            });
-                          }}
-                        >
-                          详情
-                        </Button>
-                      ),
-                    },
-                  ]}
-                />
-                {selectedUser ? (
-                  <Card
-                    title={`用户 ${selectedUser}`}
-                    style={{ marginTop: 16 }}
+  const panels = [
+    {
+      key: "wallets",
+      label: "钱包",
+      children: (
+        <Card>
+          <Form
+            layout="inline"
+            onFinish={async (values: { q: string }) => {
+              const payload = await request<{ items: WalletHit[] }>(
+                `/admin/wallets?q=${encodeURIComponent(values.q)}`,
+              );
+              setWallets(payload.items);
+            }}
+          >
+            <Form.Item name="q" rules={[{ required: true }]}>
+              <Input placeholder="手机号 / 用户 ID / 流水号" />
+            </Form.Item>
+            <Button htmlType="submit" type="primary">
+              查询
+            </Button>
+          </Form>
+          <Table
+            style={{ marginTop: 16 }}
+            rowKey="user_id"
+            dataSource={wallets}
+            pagination={false}
+            columns={[
+              { title: "用户", dataIndex: "user_id" },
+              { title: "账号", dataIndex: "username" },
+              { title: "手机", dataIndex: "phone_masked" },
+              {
+                title: "操作",
+                render: (_value, row) => (
+                  <Button
+                    onClick={() => {
+                      void request<WalletDetail>(
+                        `/admin/wallets/${row.user_id}`,
+                      ).then((detail) => {
+                        setWalletDetail(detail);
+                        setSelectedUser(row.user_id);
+                      });
+                    }}
                   >
-                    <Descriptions size="small" column={2}>
-                      <Descriptions.Item label="可用余额">
-                        ¥{walletDetail?.summary?.available_cny ?? "--"}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="账户状态">
-                        {walletDetail?.summary?.account_status ?? "--"}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="预占">
-                        {walletDetail?.summary?.reserved_micro_cny ?? 0}
-                      </Descriptions.Item>
-                      <Descriptions.Item label="欠款">
-                        {walletDetail?.summary?.debt_micro_cny ?? 0}
-                      </Descriptions.Item>
-                    </Descriptions>
-                    <Table
-                      style={{ marginTop: 12 }}
-                      size="small"
-                      pagination={false}
-                      rowKey="bucket"
-                      dataSource={walletDetail?.summary?.buckets ?? []}
-                      columns={[
-                        { title: "分桶", dataIndex: "bucket" },
-                        { title: "余额", dataIndex: "remaining_cny" },
-                      ]}
-                    />
-                    <Table
-                      style={{ marginTop: 12 }}
-                      size="small"
-                      pagination={false}
-                      rowKey="order_no"
-                      dataSource={walletDetail?.recharge_orders ?? []}
-                      columns={[
-                        { title: "充值单", dataIndex: "order_no" },
-                        { title: "状态", dataIndex: "status" },
-                        { title: "本金", dataIndex: "principal_cny" },
-                      ]}
-                    />
+                    详情
+                  </Button>
+                ),
+              },
+            ]}
+          />
+          {selectedUser ? (
+            <Card title={`用户 ${selectedUser}`} style={{ marginTop: 16 }}>
+              <Descriptions size="small" column={2}>
+                <Descriptions.Item label="可用余额">
+                  ¥{walletDetail?.summary?.available_cny ?? "--"}
+                </Descriptions.Item>
+                <Descriptions.Item label="账户状态">
+                  {walletDetail?.summary?.account_status ?? "--"}
+                </Descriptions.Item>
+                <Descriptions.Item label="预占">
+                  {walletDetail?.summary?.reserved_micro_cny ?? 0}
+                </Descriptions.Item>
+                <Descriptions.Item label="欠款">
+                  {walletDetail?.summary?.debt_micro_cny ?? 0}
+                </Descriptions.Item>
+              </Descriptions>
+              <Table
+                style={{ marginTop: 12 }}
+                size="small"
+                pagination={false}
+                rowKey="bucket"
+                dataSource={walletDetail?.summary?.buckets ?? []}
+                columns={[
+                  { title: "分桶", dataIndex: "bucket" },
+                  { title: "余额", dataIndex: "remaining_cny" },
+                ]}
+              />
+              <Table
+                style={{ marginTop: 12 }}
+                size="small"
+                pagination={false}
+                rowKey="order_no"
+                dataSource={walletDetail?.recharge_orders ?? []}
+                columns={[
+                  { title: "充值单", dataIndex: "order_no" },
+                  { title: "状态", dataIndex: "status" },
+                  { title: "本金", dataIndex: "principal_cny" },
+                ]}
+              />
+              <Button
+                style={{ marginTop: 12 }}
+                onClick={() => {
+                  setFreezeReason("");
+                  setFreezeOpen("freeze");
+                }}
+              >
+                冻结
+              </Button>
+              <Button
+                style={{ marginLeft: 8 }}
+                onClick={() => {
+                  setFreezeReason("");
+                  setFreezeOpen("unfreeze");
+                }}
+              >
+                解冻
+              </Button>
+              <Button
+                style={{ marginLeft: 8 }}
+                onClick={() => setAdjustOpen(true)}
+              >
+                调账
+              </Button>
+            </Card>
+          ) : null}
+        </Card>
+      ),
+    },
+    {
+      key: "orders",
+      label: "充值单",
+      children: (
+        <Card>
+          <Button type="primary" onClick={() => setOrderOpen(true)}>
+            新建充值
+          </Button>
+          <Button style={{ marginLeft: 8 }} onClick={() => setRefundOpen(true)}>
+            申请退款
+          </Button>
+          <Button
+            style={{ marginLeft: 8 }}
+            onClick={() => setReverseOpen(true)}
+          >
+            冲红
+          </Button>
+          <Table
+            style={{ marginTop: 16 }}
+            rowKey={(row) => String(row.order_no)}
+            dataSource={orders}
+            pagination={false}
+            columns={[
+              { title: "单号", dataIndex: "order_no" },
+              { title: "状态", dataIndex: "status" },
+              { title: "ID", dataIndex: "id" },
+              {
+                title: "操作",
+                render: (_value, row) => (
+                  <Popconfirm
+                    title="确认这笔充值已到账？"
+                    onConfirm={() => {
+                      void request(
+                        `/admin/recharge-orders/${String(row.id)}/confirm-paid`,
+                        { method: "POST" },
+                      )
+                        .then(() => message.success("已确认到账"))
+                        .catch((exc: unknown) =>
+                          message.error(apiErrorMessage(exc, "确认失败")),
+                        );
+                    }}
+                  >
+                    <Button>确认到账</Button>
+                  </Popconfirm>
+                ),
+              },
+            ]}
+          />
+          <Button
+            style={{ marginTop: 16 }}
+            onClick={() => {
+              void Promise.all([
+                request<{ items: Record<string, unknown>[] }>(
+                  "/admin/recharge-orders",
+                ),
+                request<{ items: Record<string, unknown>[] }>("/admin/refunds"),
+                request<{ items: Record<string, unknown>[] }>(
+                  "/admin/approvals",
+                ),
+              ]).then(([orderPage, refundPage, approvalPage]) => {
+                setOrders(orderPage.items);
+                setRefunds(refundPage.items);
+                setApprovals(approvalPage.items);
+              });
+            }}
+          >
+            刷新订单、退款与复核
+          </Button>
+          <Table
+            style={{ marginTop: 16 }}
+            rowKey={(row) => String(row.id)}
+            dataSource={refunds}
+            pagination={false}
+            columns={[
+              { title: "退款", dataIndex: "refund_no" },
+              { title: "状态", dataIndex: "status" },
+              { title: "金额", dataIndex: "amount_cny" },
+              { title: "申请人", dataIndex: "requested_by" },
+              {
+                title: "操作",
+                render: (_value, row) => (
+                  <>
                     <Popconfirm
-                      title="确认冻结该钱包？"
-                      onConfirm={() => {
-                        void request(`/admin/wallets/${selectedUser}/freeze`, {
-                          method: "POST",
-                          body: JSON.stringify({ reason: "operator freeze" }),
-                        }).then(() => message.success("已冻结"));
-                      }}
-                    >
-                      <Button style={{ marginTop: 12 }}>冻结</Button>
-                    </Popconfirm>
-                    <Popconfirm
-                      title="确认解冻该钱包？"
+                      title="确认批准这笔退款？"
                       onConfirm={() => {
                         void request(
-                          `/admin/wallets/${selectedUser}/unfreeze`,
+                          `/admin/refunds/${String(row.id)}/approve`,
+                          { method: "POST" },
+                        )
+                          .then(() => message.success("已批准"))
+                          .catch((exc: unknown) =>
+                            message.error(apiErrorMessage(exc, "批准失败")),
+                          );
+                      }}
+                    >
+                      <Button>批准</Button>
+                    </Popconfirm>
+                    <Button
+                      style={{ marginLeft: 8 }}
+                      onClick={() => {
+                        setPayoutRef("");
+                        setPayoutTarget(String(row.id));
+                      }}
+                    >
+                      登记打款
+                    </Button>
+                    <Button
+                      style={{ marginLeft: 8 }}
+                      onClick={() => {
+                        void request(
+                          `/admin/refunds/${String(row.id)}/reject`,
                           {
                             method: "POST",
-                            body: JSON.stringify({
-                              reason: "operator unfreeze",
-                            }),
                           },
-                        ).then(() => message.success("已解冻"));
+                        ).then(() => message.success("已拒绝"));
                       }}
                     >
-                      <Button style={{ marginLeft: 8 }}>解冻</Button>
+                      拒绝
+                    </Button>
+                  </>
+                ),
+              },
+            ]}
+          />
+          <Typography.Title level={5}>大额复核</Typography.Title>
+          <Table
+            rowKey={(row) => String(row.id)}
+            dataSource={approvals}
+            pagination={false}
+            columns={[
+              { title: "复核", dataIndex: "id" },
+              { title: "类型", dataIndex: "kind" },
+              { title: "目标", dataIndex: "target_id" },
+              { title: "状态", dataIndex: "status" },
+              {
+                title: "操作",
+                render: (_value, row) => (
+                  <>
+                    <Popconfirm
+                      title="确认批准这笔复核？"
+                      onConfirm={() => {
+                        void request(
+                          `/admin/approvals/${String(row.id)}/approve`,
+                          { method: "POST" },
+                        )
+                          .then(() => message.success("已批准复核"))
+                          .catch((exc: unknown) =>
+                            message.error(apiErrorMessage(exc, "批准失败")),
+                          );
+                      }}
+                    >
+                      <Button>批准</Button>
                     </Popconfirm>
-                    <Form
-                      style={{ marginTop: 12 }}
-                      layout="inline"
-                      onFinish={async (values: {
-                        delta_cny: string;
-                        reason: string;
-                      }) => {
-                        await request("/admin/credits/adjust", {
-                          method: "POST",
-                          body: JSON.stringify({
-                            user_id: selectedUser,
-                            delta_cny: values.delta_cny,
-                            reason: values.reason,
-                            bucket: "comp",
-                            idempotency_key: `adj-${Date.now()}`,
-                          }),
-                        });
-                        message.success("已调账");
+                    <Button
+                      style={{ marginLeft: 8 }}
+                      onClick={() => {
+                        setRejectReason("");
+                        setRejectTarget(String(row.id));
                       }}
                     >
-                      <Form.Item name="delta_cny" rules={[{ required: true }]}>
-                        <Input placeholder="调账金额，可负" />
-                      </Form.Item>
-                      <Form.Item name="reason" rules={[{ required: true }]}>
-                        <Input placeholder="原因" />
-                      </Form.Item>
-                      <Button htmlType="submit">调账</Button>
-                    </Form>
-                  </Card>
-                ) : null}
-              </Card>
-            ),
-          },
-          {
-            key: "orders",
-            label: "充值单",
-            children: (
-              <Card>
-                <Form
-                  layout="vertical"
-                  onFinish={async (values: Record<string, string>) => {
-                    try {
-                      const created = await request<Record<string, unknown>>(
-                        "/admin/recharge-orders",
-                        {
-                          method: "POST",
-                          body: JSON.stringify({
-                            ...values,
-                            proof_file_ids: String(values.proof_ids || "")
-                              .split(/[,，\s]+/)
-                              .map((item) => item.trim())
-                              .filter(Boolean),
-                            idempotency_key: `ops-${Date.now()}`,
-                          }),
-                        },
-                      );
-                      setOrders((current) => [created, ...current]);
-                      message.success("已建单");
-                    } catch (exc) {
-                      message.error(apiErrorMessage(exc, "建单失败"));
-                    }
-                  }}
-                >
-                  <Form.Item
-                    name="user_id"
-                    label="用户 ID"
-                    rules={[{ required: true }]}
-                  >
-                    <Input />
-                  </Form.Item>
-                  <Form.Item
-                    name="principal_cny"
-                    label="本金"
-                    rules={[{ required: true }]}
-                  >
-                    <Input />
-                  </Form.Item>
-                  <Form.Item
-                    name="paid_cny"
-                    label="实收"
-                    rules={[{ required: true }]}
-                  >
-                    <Input />
-                  </Form.Item>
-                  <Form.Item
-                    name="method"
-                    label="方式"
-                    initialValue="bank_transfer"
-                  >
-                    <Input />
-                  </Form.Item>
-                  <Form.Item
-                    name="payment_ref"
-                    label="流水号"
-                    rules={[{ required: true }]}
-                  >
-                    <Input />
-                  </Form.Item>
-                  <Form.Item
-                    name="payer_name"
-                    label="付款方"
-                    rules={[{ required: true }]}
-                  >
-                    <Input />
-                  </Form.Item>
-                  <Form.Item
-                    name="proof_ids"
-                    label="凭证 ID 或说明"
-                    rules={[{ required: true }]}
-                  >
-                    <Input placeholder="多个凭证用逗号分隔" />
-                  </Form.Item>
-                  <Button htmlType="submit" type="primary">
-                    新建后台充值
-                  </Button>
-                </Form>
-                <Table
-                  style={{ marginTop: 16 }}
-                  rowKey={(row) => String(row.order_no)}
-                  dataSource={orders}
-                  pagination={false}
-                  columns={[
-                    { title: "单号", dataIndex: "order_no" },
-                    { title: "状态", dataIndex: "status" },
-                    { title: "ID", dataIndex: "id" },
-                    {
-                      title: "操作",
-                      render: (_value, row) => (
-                        <Button
-                          onClick={() => {
-                            void request(
-                              `/admin/recharge-orders/${String(
-                                row.id,
-                              )}/confirm-paid`,
-                              {
-                                method: "POST",
-                              },
-                            )
-                              .then(() => message.success("已确认到账"))
-                              .catch((exc: unknown) =>
-                                message.error(apiErrorMessage(exc, "确认失败")),
-                              );
-                          }}
-                        >
-                          确认到账
-                        </Button>
-                      ),
-                    },
-                  ]}
-                />
-                <Form
-                  style={{ marginTop: 16 }}
-                  layout="inline"
-                  onFinish={async (values: { refund_id: string }) => {
-                    await request(
-                      `/admin/refunds/${values.refund_id}/approve`,
-                      { method: "POST" },
-                    );
-                    message.success("已审批退款");
-                  }}
-                >
-                  <Form.Item name="refund_id" rules={[{ required: true }]}>
-                    <Input placeholder="退款单 ID" />
-                  </Form.Item>
-                  <Button htmlType="submit">审批退款</Button>
-                </Form>
-                <Button
-                  style={{ marginTop: 16 }}
-                  onClick={() => {
-                    void Promise.all([
-                      request<{ items: Record<string, unknown>[] }>(
-                        "/admin/recharge-orders",
-                      ),
-                      request<{ items: Record<string, unknown>[] }>(
-                        "/admin/refunds",
-                      ),
-                      request<{ items: Record<string, unknown>[] }>(
-                        "/admin/approvals",
-                      ),
-                    ]).then(([orderPage, refundPage, approvalPage]) => {
-                      setOrders(orderPage.items);
-                      setRefunds(refundPage.items);
-                      setApprovals(approvalPage.items);
-                    });
-                  }}
-                >
-                  刷新订单、退款与复核
-                </Button>
-                <Table
-                  style={{ marginTop: 16 }}
-                  rowKey={(row) => String(row.id)}
-                  dataSource={refunds}
-                  pagination={false}
-                  columns={[
-                    { title: "退款", dataIndex: "refund_no" },
-                    { title: "状态", dataIndex: "status" },
-                    { title: "金额", dataIndex: "amount_cny" },
-                    { title: "申请人", dataIndex: "requested_by" },
-                    {
-                      title: "操作",
-                      render: (_value, row) => (
-                        <>
-                          <Button
-                            onClick={() => {
-                              void request(
-                                `/admin/refunds/${String(row.id)}/approve`,
-                                {
-                                  method: "POST",
-                                },
-                              )
-                                .then(() => message.success("已批准"))
-                                .catch((exc: unknown) =>
-                                  message.error(
-                                    apiErrorMessage(exc, "批准失败"),
-                                  ),
-                                );
-                            }}
-                          >
-                            批准
-                          </Button>
-                          <Button
-                            style={{ marginLeft: 8 }}
-                            onClick={() => {
-                              setPayoutRef("");
-                              setPayoutTarget(String(row.id));
-                            }}
-                          >
-                            登记打款
-                          </Button>
-                          <Button
-                            style={{ marginLeft: 8 }}
-                            onClick={() => {
-                              void request(
-                                `/admin/refunds/${String(row.id)}/reject`,
-                                {
-                                  method: "POST",
-                                },
-                              ).then(() => message.success("已拒绝"));
-                            }}
-                          >
-                            拒绝
-                          </Button>
-                        </>
-                      ),
-                    },
-                  ]}
-                />
-                <Form
-                  style={{ marginTop: 8 }}
-                  layout="inline"
-                  onFinish={async (values: {
-                    order_id: string;
-                    amount_cny: string;
-                    reason: string;
-                    payee_name: string;
-                    identity_verified?: boolean;
-                  }) => {
-                    try {
-                      await request(
-                        `/admin/recharge-orders/${values.order_id}/refunds`,
-                        {
-                          method: "POST",
-                          body: JSON.stringify({
-                            amount_cny: values.amount_cny,
-                            reason: values.reason,
-                            idempotency_key: `rf-${Date.now()}`,
-                            payout_method: "offline",
-                            identity_verified: Boolean(
-                              values.identity_verified,
-                            ),
-                            payee_name: values.payee_name,
-                          }),
-                        },
-                      );
-                      message.success("已提交退款申请");
-                    } catch (exc) {
-                      message.error(apiErrorMessage(exc, "申请失败"));
-                    }
-                  }}
-                >
-                  <Form.Item name="order_id" rules={[{ required: true }]}>
-                    <Input placeholder="订单 ID" />
-                  </Form.Item>
-                  <Form.Item name="amount_cny" rules={[{ required: true }]}>
-                    <Input placeholder="退款金额" />
-                  </Form.Item>
-                  <Form.Item name="reason" rules={[{ required: true }]}>
-                    <Input placeholder="原因" />
-                  </Form.Item>
-                  <Form.Item name="payee_name" rules={[{ required: true }]}>
-                    <Input placeholder="收款人" />
-                  </Form.Item>
-                  <Form.Item name="identity_verified" valuePropName="checked">
-                    <Checkbox>已核验身份</Checkbox>
-                  </Form.Item>
-                  <Button htmlType="submit">申请退款</Button>
-                </Form>
-                <Form
-                  style={{ marginTop: 8 }}
-                  layout="inline"
-                  onFinish={async (values: {
-                    order_id: string;
-                    reason: string;
-                  }) => {
-                    try {
-                      await request(
-                        `/admin/recharge-orders/${values.order_id}/reverse`,
-                        {
-                          method: "POST",
-                          body: JSON.stringify({ reason: values.reason }),
-                        },
-                      );
-                      message.success("已提交冲红，等待另一人审批");
-                    } catch (exc) {
-                      message.error(apiErrorMessage(exc, "冲红失败"));
-                    }
-                  }}
-                >
-                  <Form.Item name="order_id" rules={[{ required: true }]}>
-                    <Input placeholder="冲红订单 ID" />
-                  </Form.Item>
-                  <Form.Item name="reason" rules={[{ required: true }]}>
-                    <Input placeholder="冲红原因" />
-                  </Form.Item>
-                  <Button htmlType="submit">冲红</Button>
-                </Form>
-                <Typography.Title level={5}>大额复核</Typography.Title>
-                <Table
-                  rowKey={(row) => String(row.id)}
-                  dataSource={approvals}
-                  pagination={false}
-                  columns={[
-                    { title: "复核", dataIndex: "id" },
-                    { title: "类型", dataIndex: "kind" },
-                    { title: "目标", dataIndex: "target_id" },
-                    { title: "状态", dataIndex: "status" },
-                    {
-                      title: "操作",
-                      render: (_value, row) => (
-                        <>
-                          <Button
-                            onClick={() => {
-                              void request(
-                                `/admin/approvals/${String(row.id)}/approve`,
-                                {
-                                  method: "POST",
-                                },
-                              )
-                                .then(() => message.success("已批准复核"))
-                                .catch((exc: unknown) =>
-                                  message.error(
-                                    apiErrorMessage(exc, "批准失败"),
-                                  ),
-                                );
-                            }}
-                          >
-                            批准
-                          </Button>
-                          <Button
-                            style={{ marginLeft: 8 }}
-                            onClick={() => {
-                              setRejectReason("");
-                              setRejectTarget(String(row.id));
-                            }}
-                          >
-                            驳回
-                          </Button>
-                        </>
-                      ),
-                    },
-                  ]}
-                />
-              </Card>
-            ),
-          },
-          {
-            key: "cards",
-            label: "充值卡",
-            children: (
-              <Card>
-                <Form
-                  layout="inline"
-                  onFinish={async (values: Record<string, string>) => {
-                    const created = await request<{ id: number }>(
-                      "/admin/card-batches",
-                      {
-                        method: "POST",
-                        body: JSON.stringify(values),
-                      },
-                    );
-                    const exported = await request<{
-                      pins: { card_no: string; pin: string }[];
-                    }>(`/admin/card-batches/${created.id}/export`, {
-                      method: "POST",
-                    });
-                    setExportedPins(
-                      exported.pins
-                        .map((item) => `${item.card_no},${item.pin}`)
-                        .join("\n"),
-                    );
-                    message.success("已制卡并一次性导出卡密");
-                  }}
-                >
-                  <Form.Item name="face_value_cny" initialValue="10.00">
-                    <Input placeholder="面值" />
-                  </Form.Item>
-                  <Form.Item name="sale_price_cny" initialValue="10.00">
-                    <Input placeholder="售价" />
-                  </Form.Item>
-                  <Form.Item name="quantity" initialValue="1">
-                    <Input placeholder="数量" />
-                  </Form.Item>
-                  <Form.Item name="brand_code" initialValue="1234">
-                    <Input placeholder="品牌码" />
-                  </Form.Item>
-                  <Button htmlType="submit" type="primary">
-                    制卡并导出
-                  </Button>
-                </Form>
-                {exportedPins ? (
-                  <Typography.Paragraph copyable style={{ marginTop: 12 }}>
-                    {exportedPins}
-                  </Typography.Paragraph>
-                ) : null}
-                <Form
-                  style={{ marginTop: 12 }}
-                  layout="inline"
-                  onFinish={async (values: Record<string, string>) => {
-                    try {
-                      await request(
-                        `/admin/card-batches/${values.batch_id}/stock-out`,
-                        {
-                          method: "POST",
-                          body: JSON.stringify({
-                            card_no_from: values.card_no_from,
-                            card_no_to: values.card_no_to,
-                            receiver: values.receiver,
-                            amount_received_cny:
-                              values.amount_received_cny || "0",
-                          }),
-                        },
-                      );
-                      message.success("已出库");
-                    } catch (exc) {
-                      message.error(apiErrorMessage(exc, "出库失败"));
-                    }
-                  }}
-                >
-                  <Form.Item name="batch_id" rules={[{ required: true }]}>
-                    <Input placeholder="批次 ID" />
-                  </Form.Item>
-                  <Form.Item name="card_no_from" rules={[{ required: true }]}>
-                    <Input placeholder="起始卡号" />
-                  </Form.Item>
-                  <Form.Item name="card_no_to" rules={[{ required: true }]}>
-                    <Input placeholder="结束卡号" />
-                  </Form.Item>
-                  <Form.Item name="receiver" rules={[{ required: true }]}>
-                    <Input placeholder="领取人" />
-                  </Form.Item>
-                  <Form.Item name="amount_received_cny">
-                    <Input placeholder="实收金额" />
-                  </Form.Item>
-                  <Button htmlType="submit">出库</Button>
-                </Form>
-                <Form
-                  style={{ marginTop: 12 }}
-                  layout="inline"
-                  onFinish={async (values: { card_no: string }) => {
-                    try {
-                      await request(`/admin/cards/${values.card_no}/void`, {
-                        method: "POST",
-                      });
-                      message.success("已作废");
-                    } catch (exc) {
-                      message.error(apiErrorMessage(exc, "作废失败"));
-                    }
-                  }}
-                >
-                  <Form.Item name="card_no" rules={[{ required: true }]}>
-                    <Input placeholder="作废卡号" />
-                  </Form.Item>
-                  <Button htmlType="submit">作废</Button>
-                </Form>
-                <Form
-                  style={{ marginTop: 12 }}
-                  layout="inline"
-                  onFinish={async (values: { card_no: string }) => {
-                    await request(`/admin/cards/${values.card_no}/loss`, {
-                      method: "POST",
-                    });
-                    message.success("已挂失");
-                  }}
-                >
-                  <Form.Item name="card_no" rules={[{ required: true }]}>
-                    <Input placeholder="挂失卡号" />
-                  </Form.Item>
-                  <Button htmlType="submit">挂失</Button>
-                </Form>
-                <Form
-                  style={{ marginTop: 12 }}
-                  layout="inline"
-                  onFinish={async (values: {
-                    card_no: string;
-                    payee_name: string;
-                  }) => {
-                    await request(`/admin/cards/${values.card_no}/return`, {
-                      method: "POST",
-                      body: JSON.stringify({
-                        identity_verified: true,
-                        payee_name: values.payee_name,
-                        payout_method: "original",
-                      }),
-                    });
-                    message.success("已登记退卡");
-                  }}
-                >
-                  <Form.Item name="card_no" rules={[{ required: true }]}>
-                    <Input placeholder="退卡卡号" />
-                  </Form.Item>
-                  <Form.Item name="payee_name" rules={[{ required: true }]}>
-                    <Input placeholder="收款人" />
-                  </Form.Item>
-                  <Button htmlType="submit">退卡</Button>
-                </Form>
-                <Button
-                  style={{ marginTop: 12 }}
-                  onClick={() => {
-                    void request<{ items: Record<string, unknown>[] }>(
-                      "/admin/cards?q=",
-                    )
-                      .then((payload) => setCards(payload.items))
-                      .catch((exc: unknown) =>
-                        message.error(apiErrorMessage(exc, "查询失败")),
-                      );
-                  }}
-                >
-                  刷新
-                </Button>
-                <Table
-                  style={{ marginTop: 16 }}
-                  rowKey={(row) => String(row.card_no)}
-                  dataSource={cards}
-                  pagination={false}
-                  columns={[
-                    { title: "卡号", dataIndex: "card_no" },
-                    { title: "状态", dataIndex: "status" },
-                  ]}
-                />
-              </Card>
-            ),
-          },
-          {
-            key: "holds",
-            label: "未结算",
-            children: (
-              <Card>
-                <Table
-                  rowKey={(row) => String(row.id)}
-                  dataSource={holds}
-                  pagination={false}
-                  columns={[
-                    { title: "Hold", dataIndex: "id" },
-                    { title: "模型", dataIndex: "model_ref" },
-                    { title: "错误", dataIndex: "last_error" },
-                  ]}
-                />
-                <Form
-                  style={{ marginTop: 16 }}
-                  layout="inline"
-                  onFinish={async (values: {
-                    hold_id: string;
-                    reason: string;
-                  }) => {
-                    try {
-                      await request(
-                        `/admin/finance/holds/${values.hold_id}/writeoff`,
-                        {
-                          method: "POST",
-                          body: JSON.stringify({ reason: values.reason }),
-                        },
-                      );
-                      message.success("已核销");
-                    } catch (exc) {
-                      message.error(apiErrorMessage(exc, "核销失败"));
-                    }
-                  }}
-                >
-                  <Form.Item name="hold_id" rules={[{ required: true }]}>
-                    <Input placeholder="Hold ID" />
-                  </Form.Item>
-                  <Form.Item name="reason" rules={[{ required: true }]}>
-                    <Input placeholder="核销原因" />
-                  </Form.Item>
-                  <Button htmlType="submit">人工核销</Button>
-                </Form>
-              </Card>
-            ),
-          },
-          {
-            key: "pricing",
-            label: "计价",
-            children: (
-              <Card>
-                <Table
-                  style={{ marginBottom: 16 }}
-                  rowKey="id"
-                  dataSource={prices}
-                  pagination={false}
-                  onRow={(row) => ({
-                    onClick: () => {
-                      pricingForm.setFieldsValue({
-                        model_ref: row.model_ref,
-                        input_cny_per_1m: row.input_cny_per_1m,
-                        output_cny_per_1m: row.output_cny_per_1m,
-                        cost_input_cny_per_1m: row.cost_input_cny_per_1m,
-                        cost_output_cny_per_1m: row.cost_output_cny_per_1m,
-                        unit_price_cny: row.unit_price_cny ?? "",
-                        hold_cap_cny: row.hold_cap_cny ?? "",
-                      });
-                    },
-                    style: { cursor: "pointer" },
-                  })}
-                  columns={[
-                    {
-                      title: "类型",
-                      dataIndex: "model_ref",
-                      render: (value: string) =>
-                        value.startsWith("plugin:") ? "插件" : "模型",
-                    },
-                    { title: "模型 / 插件", dataIndex: "model_ref" },
-                    { title: "输入售价", dataIndex: "input_cny_per_1m" },
-                    { title: "输出售价", dataIndex: "output_cny_per_1m" },
-                    { title: "输入成本", dataIndex: "cost_input_cny_per_1m" },
-                    { title: "输出成本", dataIndex: "cost_output_cny_per_1m" },
-                    {
-                      title: "插件单价",
-                      dataIndex: "unit_price_cny",
-                      render: (value: string | null) => value || "—",
-                    },
-                    {
-                      title: "插件成本",
-                      dataIndex: "cost_unit_price_cny",
-                      render: (value: string | null) => value || "—",
-                    },
-                    { title: "预占上限", dataIndex: "hold_cap_cny" },
-                    {
-                      title: "状态",
-                      dataIndex: "enabled",
-                      render: (value: boolean) => (value ? "生效" : "停用"),
-                    },
-                    {
-                      title: "生效时间",
-                      dataIndex: "effective_from",
-                      render: (value: number) =>
-                        formatServerDateTime(value, timeZone),
-                    },
-                  ]}
-                />
-                <Form
-                  form={pricingForm}
-                  layout="vertical"
-                  onFinish={async (values: Record<string, string>) => {
-                    try {
-                      await request("/admin/pricing", {
-                        method: "PUT",
-                        body: JSON.stringify({
-                          model_ref: values.model_ref,
-                          input_cny_per_1m: values.input_cny_per_1m,
-                          output_cny_per_1m: values.output_cny_per_1m,
-                          cost_input_cny_per_1m:
-                            values.cost_input_cny_per_1m || null,
-                          cost_output_cny_per_1m:
-                            values.cost_output_cny_per_1m || null,
-                          unit_price_cny: values.unit_price_cny || null,
-                          hold_cap_cny: values.hold_cap_cny || null,
-                          effective_to: values.effective_to
-                            ? Number(values.effective_to)
-                            : null,
-                          currency_note: values.currency_note || null,
-                          override_reason: values.override_reason || null,
-                        }),
-                      });
-                      message.success("已保存计价");
-                      loadPrices();
-                    } catch (exc) {
-                      message.error(apiErrorMessage(exc, "保存失败"));
-                    }
-                  }}
-                >
-                  <Form.Item
-                    name="model_ref"
-                    label="模型"
-                    rules={[{ required: true }]}
-                  >
-                    <Input />
-                  </Form.Item>
-                  <Form.Item
-                    name="input_cny_per_1m"
-                    label="输入单价 / 百万"
-                    rules={[{ required: true }]}
-                  >
-                    <Input />
-                  </Form.Item>
-                  <Form.Item
-                    name="output_cny_per_1m"
-                    label="输出单价 / 百万"
-                    rules={[{ required: true }]}
-                  >
-                    <Input />
-                  </Form.Item>
-                  <Form.Item name="cost_input_cny_per_1m" label="输入成本">
-                    <Input />
-                  </Form.Item>
-                  <Form.Item name="cost_output_cny_per_1m" label="输出成本">
-                    <Input />
-                  </Form.Item>
-                  <Form.Item name="unit_price_cny" label="插件单价">
-                    <Input />
-                  </Form.Item>
-                  <Form.Item name="hold_cap_cny" label="预占上限">
-                    <Input />
-                  </Form.Item>
-                  <Form.Item name="effective_to" label="失效时间（unix）">
-                    <Input />
-                  </Form.Item>
-                  <Form.Item name="currency_note" label="币种说明">
-                    <Input />
-                  </Form.Item>
-                  <Form.Item name="override_reason" label="改价原因">
-                    <Input />
-                  </Form.Item>
-                  <Button htmlType="submit" type="primary">
-                    保存计价
-                  </Button>
-                </Form>
-              </Card>
-            ),
-          },
-          {
-            key: "reconcile",
-            label: "对账",
-            children: (
-              <Card>
-                <Button
-                  onClick={() => {
-                    loadReconcile();
-                  }}
-                >
-                  刷新三口径对账
-                </Button>
-                <Button
-                  style={{ marginLeft: 8 }}
-                  onClick={() => {
-                    void fetch(
-                      getApiUrl("/admin/finance/reconciliation.xlsx"),
-                      {
-                        headers: { Authorization: `Bearer ${getAuthToken()}` },
-                      },
-                    )
-                      .then((response) => response.blob())
-                      .then((blob) => {
-                        const url = URL.createObjectURL(blob);
-                        const link = document.createElement("a");
-                        link.href = url;
-                        link.download = "reconciliation.xlsx";
-                        link.click();
-                        URL.revokeObjectURL(url);
-                      });
-                  }}
-                >
-                  下载 Excel
-                </Button>
-                <Button
-                  style={{ marginLeft: 8 }}
-                  onClick={() => {
-                    void fetch(getApiUrl("/admin/finance/reconciliation.csv"), {
-                      headers: { Authorization: `Bearer ${getAuthToken()}` },
-                    })
-                      .then((response) => response.blob())
-                      .then((blob) => {
-                        const url = URL.createObjectURL(blob);
-                        const link = document.createElement("a");
-                        link.href = url;
-                        link.download = "reconciliation.csv";
-                        link.click();
-                        URL.revokeObjectURL(url);
-                      });
-                  }}
-                >
-                  下载 CSV
-                </Button>
-                <Descriptions style={{ marginTop: 16 }} size="small" column={2}>
-                  <Descriptions.Item label="守恒">
-                    {reconcile
-                      ? reconcile.conservation_ok
-                        ? "通过"
-                        : "有差异"
-                      : "加载中"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="全局账本">
-                    {reconcile?.ledger_delta_micro_cny ?? "—"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="全局余额">
-                    {reconcile?.active_remaining_micro_cny ?? "—"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="全局误差">
-                    {reconcile?.global_conservation_error_micro_cny ?? "—"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="欠款侧流水">
-                    {reconcile?.debt_side_delta_micro_cny ?? "—"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="欠款账户">
-                    {reconcile?.debt_accounts_micro_cny ?? "—"}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="欠款侧误差">
-                    {reconcile?.debt_side_error_micro_cny ?? "—"}
-                  </Descriptions.Item>
-                </Descriptions>
-                <Table
-                  style={{ marginTop: 16 }}
-                  size="small"
-                  pagination={false}
-                  rowKey="bucket"
-                  dataSource={Object.entries(reconcile?.buckets ?? {}).map(
-                    ([bucket, row]) => ({ bucket, ...row }),
-                  )}
-                  columns={[
-                    { title: "分桶", dataIndex: "bucket" },
-                    { title: "账本汇总", dataIndex: "ledger_micro_cny" },
-                    { title: "余额", dataIndex: "remaining_micro_cny" },
-                    { title: "误差", dataIndex: "error_micro_cny" },
-                  ]}
-                />
-              </Card>
-            ),
-          },
-        ]}
-      />
+                      驳回
+                    </Button>
+                  </>
+                ),
+              },
+            ]}
+          />
+        </Card>
+      ),
+    },
+    {
+      key: "cards",
+      label: "充值卡",
+      children: (
+        <Card>
+          <Button type="primary" onClick={() => setIssueOpen(true)}>
+            制卡
+          </Button>
+          {exportedPins ? (
+            <Typography.Paragraph copyable style={{ marginTop: 12 }}>
+              {exportedPins}
+            </Typography.Paragraph>
+          ) : null}
+          <Button
+            style={{ marginTop: 12 }}
+            onClick={() => {
+              void request<{ items: Record<string, unknown>[] }>(
+                "/admin/cards?q=",
+              )
+                .then((payload) => setCards(payload.items))
+                .catch((exc: unknown) =>
+                  message.error(apiErrorMessage(exc, "查询失败")),
+                );
+            }}
+          >
+            刷新
+          </Button>
+          <Table
+            style={{ marginTop: 16 }}
+            rowKey={(row) => String(row.card_no)}
+            dataSource={cards}
+            pagination={false}
+            columns={[
+              { title: "卡号", dataIndex: "card_no" },
+              { title: "状态", dataIndex: "status" },
+              { title: "批次", dataIndex: "batch_id" },
+              {
+                title: "操作",
+                render: (_value, row) => (
+                  <>
+                    <Button
+                      onClick={() => {
+                        setStockCard(row);
+                        setStockOpen(true);
+                      }}
+                    >
+                      出库
+                    </Button>
+                    <Popconfirm
+                      title="确认作废这张卡？"
+                      onConfirm={() => {
+                        void request(
+                          `/admin/cards/${String(row.card_no)}/void`,
+                          {
+                            method: "POST",
+                          },
+                        )
+                          .then(() => {
+                            message.success("已作废");
+                            loadCards();
+                          })
+                          .catch((exc: unknown) =>
+                            message.error(apiErrorMessage(exc, "作废失败")),
+                          );
+                      }}
+                    >
+                      <Button style={{ marginLeft: 8 }}>作废</Button>
+                    </Popconfirm>
+                    <Popconfirm
+                      title="确认挂失这张卡？"
+                      onConfirm={() => {
+                        void request(
+                          `/admin/cards/${String(row.card_no)}/loss`,
+                          {
+                            method: "POST",
+                          },
+                        )
+                          .then(() => {
+                            message.success("已挂失");
+                            loadCards();
+                          })
+                          .catch((exc: unknown) =>
+                            message.error(apiErrorMessage(exc, "挂失失败")),
+                          );
+                      }}
+                    >
+                      <Button style={{ marginLeft: 8 }}>挂失</Button>
+                    </Popconfirm>
+                    <Button
+                      style={{ marginLeft: 8 }}
+                      onClick={() => {
+                        setReturnCard(String(row.card_no));
+                        setReturnOpen(true);
+                      }}
+                    >
+                      退卡
+                    </Button>
+                  </>
+                ),
+              },
+            ]}
+          />
+        </Card>
+      ),
+    },
+    {
+      key: "holds",
+      label: "未结算",
+      children: (
+        <Card>
+          <Table
+            rowKey={(row) => String(row.id)}
+            dataSource={holds}
+            pagination={false}
+            columns={[
+              { title: "Hold", dataIndex: "id" },
+              { title: "模型", dataIndex: "model_ref" },
+              { title: "错误", dataIndex: "last_error" },
+            ]}
+          />
+          <Form
+            style={{ marginTop: 16 }}
+            layout="inline"
+            onFinish={async (values: { hold_id: string; reason: string }) => {
+              try {
+                await request(
+                  `/admin/finance/holds/${values.hold_id}/writeoff`,
+                  {
+                    method: "POST",
+                    body: JSON.stringify({ reason: values.reason }),
+                  },
+                );
+                message.success("已核销");
+              } catch (exc) {
+                message.error(apiErrorMessage(exc, "核销失败"));
+              }
+            }}
+          >
+            <Form.Item name="hold_id" rules={[{ required: true }]}>
+              <Input placeholder="Hold ID" />
+            </Form.Item>
+            <Form.Item name="reason" rules={[{ required: true }]}>
+              <Input placeholder="核销原因" />
+            </Form.Item>
+            <Button htmlType="submit">人工核销</Button>
+          </Form>
+        </Card>
+      ),
+    },
+    {
+      key: "pricing",
+      label: "计价",
+      children: (
+        <Card>
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message={t("billingAdmin.pricingHint")}
+          />
+          <Table
+            style={{ marginBottom: 16 }}
+            rowKey="id"
+            dataSource={prices}
+            pagination={false}
+            onRow={(row) => ({
+              onClick: () => {
+                pricingForm.setFieldsValue({
+                  model_ref: row.model_ref,
+                  input_cny_per_1m: row.input_cny_per_1m,
+                  output_cny_per_1m: row.output_cny_per_1m,
+                  cost_input_cny_per_1m: row.cost_input_cny_per_1m,
+                  cost_output_cny_per_1m: row.cost_output_cny_per_1m,
+                  unit_price_cny: row.unit_price_cny ?? "",
+                  hold_cap_cny: row.hold_cap_cny ?? "",
+                  cache_read_cny_per_1m: row.cache_read_cny_per_1m ?? "",
+                  cache_write_cny_per_1m: row.cache_write_cny_per_1m ?? "",
+                });
+              },
+              style: { cursor: "pointer" },
+            })}
+            columns={[
+              {
+                title: "类型",
+                dataIndex: "model_ref",
+                width: 88,
+                render: (value: string) => (
+                  <span style={{ whiteSpace: "nowrap" }}>
+                    {value.startsWith("plugin:") ? "插件" : "模型"}
+                  </span>
+                ),
+              },
+              { title: "模型 / 插件", dataIndex: "model_ref" },
+              { title: "输入售价", dataIndex: "input_cny_per_1m" },
+              { title: "输出售价", dataIndex: "output_cny_per_1m" },
+              { title: "输入成本", dataIndex: "cost_input_cny_per_1m" },
+              { title: "输出成本", dataIndex: "cost_output_cny_per_1m" },
+              { title: "缓存读售价", dataIndex: "cache_read_cny_per_1m" },
+              { title: "缓存写售价", dataIndex: "cache_write_cny_per_1m" },
+              {
+                title: "插件单价",
+                dataIndex: "unit_price_cny",
+                render: (value: string | null) => value || "—",
+              },
+              {
+                title: "插件成本",
+                dataIndex: "cost_unit_price_cny",
+                render: (value: string | null) => value || "—",
+              },
+              {
+                title: "预占上限",
+                dataIndex: "hold_cap_cny",
+                render: (value: string | null) => value || "—",
+              },
+              {
+                title: "状态",
+                dataIndex: "enabled",
+                render: (value: boolean) => (value ? "生效" : "停用"),
+              },
+              {
+                title: "生效时间",
+                dataIndex: "effective_from",
+                render: (value: number) =>
+                  formatServerDateTime(value, timeZone),
+              },
+            ]}
+          />
+          <Form
+            form={pricingForm}
+            layout="vertical"
+            onFinish={async (values: Record<string, string>) => {
+              try {
+                await request("/admin/pricing", {
+                  method: "PUT",
+                  body: JSON.stringify({
+                    model_ref: values.model_ref,
+                    input_cny_per_1m: values.input_cny_per_1m,
+                    output_cny_per_1m: values.output_cny_per_1m,
+                    cost_input_cny_per_1m: values.cost_input_cny_per_1m || null,
+                    cost_output_cny_per_1m:
+                      values.cost_output_cny_per_1m || null,
+                    unit_price_cny: values.unit_price_cny || null,
+                    hold_cap_cny: values.hold_cap_cny || null,
+                    cache_read_cny_per_1m: values.cache_read_cny_per_1m || null,
+                    cache_write_cny_per_1m:
+                      values.cache_write_cny_per_1m || null,
+                    effective_to: values.effective_to
+                      ? Number(values.effective_to)
+                      : null,
+                    currency_note: values.currency_note || null,
+                    override_reason: values.override_reason || null,
+                  }),
+                });
+                message.success("已保存计价");
+                loadPrices();
+              } catch (exc) {
+                message.error(apiErrorMessage(exc, "保存失败"));
+              }
+            }}
+          >
+            <Form.Item
+              name="model_ref"
+              label="模型"
+              rules={[{ required: true }]}
+            >
+              <Input />
+            </Form.Item>
+            <Form.Item
+              name="input_cny_per_1m"
+              label="输入单价 / 百万"
+              rules={[{ required: true }]}
+            >
+              <Input />
+            </Form.Item>
+            <Form.Item
+              name="output_cny_per_1m"
+              label="输出单价 / 百万"
+              rules={[{ required: true }]}
+            >
+              <Input />
+            </Form.Item>
+            <Form.Item name="cost_input_cny_per_1m" label="输入成本">
+              <Input />
+            </Form.Item>
+            <Form.Item name="cost_output_cny_per_1m" label="输出成本">
+              <Input />
+            </Form.Item>
+            <Form.Item name="unit_price_cny" label="插件单价">
+              <Input />
+            </Form.Item>
+            <Form.Item name="hold_cap_cny" label="预占上限">
+              <Input />
+            </Form.Item>
+            <Form.Item name="cache_read_cny_per_1m" label="缓存读售价 / 百万">
+              <Input />
+            </Form.Item>
+            <Form.Item name="cache_write_cny_per_1m" label="缓存写售价 / 百万">
+              <Input />
+            </Form.Item>
+            <Form.Item name="effective_to" label="失效时间（unix）">
+              <Input />
+            </Form.Item>
+            <Form.Item name="currency_note" label="币种说明">
+              <Input />
+            </Form.Item>
+            <Form.Item name="override_reason" label="改价原因">
+              <Input />
+            </Form.Item>
+            <Button htmlType="submit" type="primary">
+              保存计价
+            </Button>
+          </Form>
+        </Card>
+      ),
+    },
+    {
+      key: "reconcile",
+      label: "对账",
+      children: (
+        <Card>
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message={t("billingAdmin.reconcileHint")}
+          />
+          <Button
+            onClick={() => {
+              loadReconcile();
+            }}
+          >
+            刷新三口径对账
+          </Button>
+          <Button
+            style={{ marginLeft: 8 }}
+            onClick={() => {
+              void fetch(getApiUrl("/admin/finance/reconciliation.xlsx"), {
+                headers: { Authorization: `Bearer ${getAuthToken()}` },
+              })
+                .then((response) => response.blob())
+                .then((blob) => {
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = "reconciliation.xlsx";
+                  link.click();
+                  URL.revokeObjectURL(url);
+                });
+            }}
+          >
+            下载 Excel
+          </Button>
+          <Button
+            style={{ marginLeft: 8 }}
+            onClick={() => {
+              void fetch(getApiUrl("/admin/finance/reconciliation.csv"), {
+                headers: { Authorization: `Bearer ${getAuthToken()}` },
+              })
+                .then((response) => response.blob())
+                .then((blob) => {
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = "reconciliation.csv";
+                  link.click();
+                  URL.revokeObjectURL(url);
+                });
+            }}
+          >
+            下载 CSV
+          </Button>
+          <Descriptions style={{ marginTop: 16 }} size="small" column={2}>
+            <Descriptions.Item label="守恒">
+              {reconcile
+                ? reconcile.conservation_ok
+                  ? "通过"
+                  : "有差异"
+                : "加载中"}
+            </Descriptions.Item>
+            <Descriptions.Item label="全局账本">
+              {reconcile?.ledger_delta_micro_cny ?? "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="全局余额">
+              {reconcile?.active_remaining_micro_cny ?? "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="全局误差">
+              {reconcile?.global_conservation_error_micro_cny ?? "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="欠款侧流水">
+              {reconcile?.debt_side_delta_micro_cny ?? "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="欠款账户">
+              {reconcile?.debt_accounts_micro_cny ?? "—"}
+            </Descriptions.Item>
+            <Descriptions.Item label="欠款侧误差">
+              {reconcile?.debt_side_error_micro_cny ?? "—"}
+            </Descriptions.Item>
+          </Descriptions>
+          <Table
+            style={{ marginTop: 16 }}
+            size="small"
+            pagination={false}
+            rowKey="bucket"
+            dataSource={Object.entries(reconcile?.buckets ?? {}).map(
+              ([bucket, row]) => ({ bucket, ...row }),
+            )}
+            columns={[
+              { title: "分桶", dataIndex: "bucket" },
+              { title: "账本汇总", dataIndex: "ledger_micro_cny" },
+              { title: "余额", dataIndex: "remaining_micro_cny" },
+              { title: "误差", dataIndex: "error_micro_cny" },
+            ]}
+          />
+        </Card>
+      ),
+    },
+  ];
+
+  return (
+    <PageShell.Tabbed
+      title={t("pageShell.adminBilling.title")}
+      subtitle={t("pageShell.adminBilling.subtitle")}
+      tabBar={<TabBar tabs={TABS} activeKey={tab} onChange={selectTab} />}
+    >
+      {panels.find((panel) => panel.key === tab)?.children}
+      <Modal
+        title="新建充值"
+        open={orderOpen}
+        onCancel={() => setOrderOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          initialValues={{ method: "bank_transfer" }}
+          onFinish={async (values: Record<string, string>) => {
+            try {
+              const created = await request<Record<string, unknown>>(
+                "/admin/recharge-orders",
+                {
+                  method: "POST",
+                  body: JSON.stringify({
+                    ...values,
+                    proof_file_ids: String(values.proof_ids || "")
+                      .split(/[,，\s]+/)
+                      .map((item) => item.trim())
+                      .filter(Boolean),
+                    idempotency_key: `ops-${Date.now()}`,
+                  }),
+                },
+              );
+              setOrders((current) => [created, ...current]);
+              message.success("已建单");
+              setOrderOpen(false);
+            } catch (exc) {
+              message.error(apiErrorMessage(exc, "建单失败"));
+            }
+          }}
+        >
+          <Form.Item
+            name="user_id"
+            label="用户 ID"
+            rules={[{ required: true, message: "请填写用户 ID" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="principal_cny"
+            label="本金"
+            rules={[{ required: true, message: "请填写本金" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="paid_cny"
+            label="实收"
+            rules={[{ required: true, message: "请填写实收" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="method"
+            label="方式"
+            rules={[{ required: true, message: "请选择方式" }]}
+          >
+            <Select options={OFFLINE_METHODS} />
+          </Form.Item>
+          <Form.Item
+            name="payment_ref"
+            label="流水号"
+            rules={[{ required: true, message: "请填写流水号" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="payer_name"
+            label="付款方"
+            rules={[{ required: true, message: "请填写付款方" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="proof_ids"
+            label="凭证 ID 或说明"
+            rules={[{ required: true, message: "请填写凭证" }]}
+          >
+            <Input placeholder="多个凭证用逗号分隔" />
+          </Form.Item>
+          <Button onClick={() => setOrderOpen(false)}>取消</Button>
+          <Button htmlType="submit" type="primary" style={{ marginLeft: 8 }}>
+            确定
+          </Button>
+        </Form>
+      </Modal>
+      <Modal
+        title="申请退款"
+        open={refundOpen}
+        onCancel={() => setRefundOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          onFinish={async (values: {
+            order_id: string;
+            amount_cny: string;
+            reason: string;
+            payee_name: string;
+            identity_verified?: boolean;
+          }) => {
+            try {
+              await request(
+                `/admin/recharge-orders/${values.order_id}/refunds`,
+                {
+                  method: "POST",
+                  body: JSON.stringify({
+                    amount_cny: values.amount_cny,
+                    reason: values.reason,
+                    idempotency_key: `rf-${Date.now()}`,
+                    payout_method: "offline",
+                    identity_verified: Boolean(values.identity_verified),
+                    payee_name: values.payee_name,
+                  }),
+                },
+              );
+              message.success("已提交退款申请");
+              setRefundOpen(false);
+              loadOrders();
+            } catch (exc) {
+              message.error(apiErrorMessage(exc, "申请失败"));
+            }
+          }}
+        >
+          <Form.Item
+            name="order_id"
+            label="订单 ID"
+            rules={[{ required: true, message: "请填写订单 ID" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="amount_cny"
+            label="退款金额"
+            rules={[{ required: true, message: "请填写金额" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="reason"
+            label="原因"
+            rules={[
+              { required: true, min: 5, message: "请填写至少 5 个字的原因" },
+            ]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="payee_name"
+            label="收款人"
+            rules={[{ required: true, message: "请填写收款人" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item name="identity_verified" valuePropName="checked">
+            <Checkbox>已核验身份</Checkbox>
+          </Form.Item>
+          <Button onClick={() => setRefundOpen(false)}>取消</Button>
+          <Button htmlType="submit" type="primary" style={{ marginLeft: 8 }}>
+            确定
+          </Button>
+        </Form>
+      </Modal>
+      <Modal
+        title="冲红"
+        open={reverseOpen}
+        onCancel={() => setReverseOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          onFinish={async (values: { order_id: string; reason: string }) => {
+            try {
+              await request(
+                `/admin/recharge-orders/${values.order_id}/reverse`,
+                {
+                  method: "POST",
+                  body: JSON.stringify({ reason: values.reason }),
+                },
+              );
+              message.success("已提交冲红，等待另一人审批");
+              setReverseOpen(false);
+              loadOrders();
+            } catch (exc) {
+              message.error(apiErrorMessage(exc, "冲红失败"));
+            }
+          }}
+        >
+          <Form.Item
+            name="order_id"
+            label="订单 ID"
+            rules={[{ required: true, message: "请填写订单 ID" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="reason"
+            label="冲红原因"
+            rules={[
+              { required: true, min: 5, message: "请填写至少 5 个字的原因" },
+            ]}
+          >
+            <Input />
+          </Form.Item>
+          <Button onClick={() => setReverseOpen(false)}>取消</Button>
+          <Button htmlType="submit" type="primary" style={{ marginLeft: 8 }}>
+            确定
+          </Button>
+        </Form>
+      </Modal>
+      <Modal
+        title="制卡"
+        open={issueOpen}
+        onCancel={() => setIssueOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          initialValues={{
+            face_value_cny: "10.00",
+            sale_price_cny: "10.00",
+            quantity: "1",
+            brand_code: "1234",
+          }}
+          onFinish={async (values: Record<string, string>) => {
+            try {
+              const created = await request<{ id: number }>(
+                "/admin/card-batches",
+                {
+                  method: "POST",
+                  body: JSON.stringify(values),
+                },
+              );
+              const exported = await request<{
+                pins: { card_no: string; pin: string }[];
+              }>(`/admin/card-batches/${created.id}/export`, {
+                method: "POST",
+              });
+              setExportedPins(
+                exported.pins
+                  .map((item) => `${item.card_no},${item.pin}`)
+                  .join("\n"),
+              );
+              message.success("已制卡并一次性导出卡密");
+              setIssueOpen(false);
+              loadCards();
+            } catch (exc) {
+              message.error(apiErrorMessage(exc, "制卡失败"));
+            }
+          }}
+        >
+          <Form.Item
+            name="face_value_cny"
+            label="面值"
+            rules={[{ required: true, message: "请填写面值" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="sale_price_cny"
+            label="售价"
+            rules={[{ required: true, message: "请填写售价" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="quantity"
+            label="数量"
+            rules={[{ required: true, message: "请填写数量" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="brand_code"
+            label="品牌码"
+            rules={[{ required: true, message: "请填写 4 位品牌码" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Button onClick={() => setIssueOpen(false)}>取消</Button>
+          <Button htmlType="submit" type="primary" style={{ marginLeft: 8 }}>
+            确定
+          </Button>
+        </Form>
+      </Modal>
+      <Modal
+        title="出库"
+        open={stockOpen}
+        onCancel={() => setStockOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          initialValues={{
+            batch_id: stockCard ? String(stockCard.batch_id ?? "") : "",
+            card_no_from: stockCard ? String(stockCard.card_no ?? "") : "",
+            card_no_to: stockCard ? String(stockCard.card_no ?? "") : "",
+          }}
+          onFinish={async (values: Record<string, string>) => {
+            try {
+              await request(
+                `/admin/card-batches/${values.batch_id}/stock-out`,
+                {
+                  method: "POST",
+                  body: JSON.stringify({
+                    card_no_from: values.card_no_from,
+                    card_no_to: values.card_no_to,
+                    receiver: values.receiver,
+                    amount_received_cny: values.amount_received_cny || "0",
+                  }),
+                },
+              );
+              message.success("已出库");
+              setStockOpen(false);
+              loadCards();
+            } catch (exc) {
+              message.error(apiErrorMessage(exc, "出库失败"));
+            }
+          }}
+        >
+          <Form.Item
+            name="batch_id"
+            label="批次 ID"
+            rules={[{ required: true, message: "请填写批次" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="card_no_from"
+            label="起始卡号"
+            rules={[{ required: true, message: "请填写起始卡号" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="card_no_to"
+            label="结束卡号"
+            rules={[{ required: true, message: "请填写结束卡号" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="receiver"
+            label="领取人"
+            rules={[{ required: true, message: "请填写领取人" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item name="amount_received_cny" label="实收金额">
+            <Input />
+          </Form.Item>
+          <Button onClick={() => setStockOpen(false)}>取消</Button>
+          <Button htmlType="submit" type="primary" style={{ marginLeft: 8 }}>
+            确定
+          </Button>
+        </Form>
+      </Modal>
+      <Modal
+        title="退卡"
+        open={returnOpen}
+        onCancel={() => setReturnOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          onFinish={(values: { payee_name: string }) => {
+            if (!returnCard) return;
+            Modal.confirm({
+              title: "确认登记退卡？",
+              content: `卡号 ${returnCard} 将退回给 ${values.payee_name}`,
+              onOk: () =>
+                request(`/admin/cards/${returnCard}/return`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    identity_verified: true,
+                    payee_name: values.payee_name,
+                    payout_method: "original",
+                  }),
+                }).then(() => {
+                  message.success("已登记退卡");
+                  setReturnOpen(false);
+                  loadCards();
+                }),
+            });
+          }}
+        >
+          <Form.Item label="卡号">
+            <Input value={returnCard ?? ""} disabled />
+          </Form.Item>
+          <Form.Item
+            name="payee_name"
+            label="同名收款人"
+            rules={[{ required: true, message: "请填写与账户同名的收款人" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Button onClick={() => setReturnOpen(false)}>取消</Button>
+          <Button htmlType="submit" type="primary" style={{ marginLeft: 8 }}>
+            确定
+          </Button>
+        </Form>
+      </Modal>
       <Modal
         title="登记打款"
         open={payoutTarget !== null}
@@ -1163,6 +1371,113 @@ export default function AdminBillingPage() {
           onChange={(event) => setRejectReason(event.target.value)}
         />
       </Modal>
-    </div>
+      <Modal
+        title={freezeOpen === "unfreeze" ? "解冻钱包" : "冻结钱包"}
+        open={freezeOpen !== null}
+        onCancel={() => setFreezeOpen(null)}
+        onOk={() => {
+          if (!selectedUser || freezeReason.trim().length < 5) {
+            message.error("请填写至少 5 个字的原因");
+            return;
+          }
+          const action = freezeOpen === "unfreeze" ? "unfreeze" : "freeze";
+          void request(`/admin/wallets/${selectedUser}/${action}`, {
+            method: "POST",
+            body: JSON.stringify({ reason: freezeReason.trim() }),
+          })
+            .then(() => {
+              message.success(action === "freeze" ? "已冻结" : "已解冻");
+              setFreezeOpen(null);
+              setFreezeReason("");
+            })
+            .catch((exc: unknown) =>
+              message.error(apiErrorMessage(exc, "操作失败")),
+            );
+        }}
+      >
+        <Form layout="vertical">
+          <Form.Item label="原因" required>
+            <Input
+              value={freezeReason}
+              onChange={(event) => setFreezeReason(event.target.value)}
+            />
+          </Form.Item>
+        </Form>
+      </Modal>
+      <Modal
+        title="调账"
+        open={adjustOpen}
+        onCancel={() => setAdjustOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          onFinish={(values: {
+            amount_cny: string;
+            direction: string;
+            reason: string;
+          }) => {
+            const amount =
+              values.direction === "debit"
+                ? `-${values.amount_cny}`
+                : values.amount_cny;
+            Modal.confirm({
+              title: "确认调账？",
+              content: `${values.direction === "debit" ? "扣减" : "增加"} ${
+                values.amount_cny
+              }`,
+              onOk: () =>
+                request("/admin/credits/adjust", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    user_id: selectedUser,
+                    delta_cny: amount,
+                    reason: values.reason,
+                    bucket: "comp",
+                    idempotency_key: `adj-${Date.now()}`,
+                  }),
+                }).then(() => {
+                  message.success("已调账");
+                  setAdjustOpen(false);
+                }),
+            });
+          }}
+        >
+          <Form.Item
+            name="amount_cny"
+            label="金额"
+            rules={[{ required: true, message: "请填写金额" }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item
+            name="direction"
+            label="方向"
+            rules={[{ required: true, message: "请选择方向" }]}
+          >
+            <Select
+              options={[
+                { value: "credit", label: "增加" },
+                { value: "debit", label: "扣减" },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item
+            name="reason"
+            label="原因"
+            rules={[
+              { required: true, min: 5, message: "请填写至少 5 个字的原因" },
+            ]}
+          >
+            <Input />
+          </Form.Item>
+          <Button onClick={() => setAdjustOpen(false)}>取消</Button>
+          <Button htmlType="submit" type="primary" style={{ marginLeft: 8 }}>
+            确定
+          </Button>
+        </Form>
+      </Modal>
+    </PageShell.Tabbed>
   );
 }

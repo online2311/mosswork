@@ -61,19 +61,33 @@ def apply_webhook(
             or str(order["currency"]) != event.currency
         ):
             mismatch = True
+        closed_paid = str(order["status"]) == "closed" and event.paid
+        if closed_paid:
+            recorded = "paid_after_close"
+        elif mismatch:
+            recorded = "mismatch"
+        else:
+            recorded = "processed"
         conn.execute(
             """
             INSERT INTO payment_webhook_events(provider, event_id, order_no, verified, result, received_at)
             VALUES (?, ?, ?, 1, ?, ?)
             """,
-            (
-                provider_code,
-                event.event_id,
-                event.order_no,
-                "mismatch" if mismatch else "processed",
-                ts,
-            ),
+            (provider_code, event.event_id, event.order_no, recorded, ts),
         )
+        if closed_paid:
+            conn.execute(
+                "INSERT INTO audit_log(ts, actor, action, target, payload) VALUES (?, ?, ?, ?, ?)",
+                (
+                    ts,
+                    "webhook",
+                    "credits.payment.paid_after_close",
+                    event.order_no,
+                    json.dumps({"event_id": event.event_id, "amount_mismatch": mismatch}),
+                ),
+            )
+            provider.refund(order, event.amount_micro_cny, f"auto-{event.event_id}")
+            return {"result": "paid_after_close"}
         if mismatch:
             _alert_once(
                 conn,
@@ -83,21 +97,6 @@ def apply_webhook(
                 window=3600,
                 payload={"result": "mismatch", "event_id": event.event_id},
             )
-        if str(order["status"]) == "closed" and event.paid:
-            conn.execute(
-                "INSERT INTO audit_log(ts, actor, action, target, payload) VALUES (?, ?, ?, ?, ?)",
-                (
-                    ts,
-                    "webhook",
-                    "credits.payment.paid_after_close",
-                    event.order_no,
-                    json.dumps({"event_id": event.event_id}),
-                ),
-            )
-            provider.refund(order, event.amount_micro_cny, f"auto-{event.event_id}")
-            return {"result": "paid_after_close"}
-        if mismatch:
-            pass
         elif str(order["status"]) == "pending" and event.paid:
             conn.execute(
                 """

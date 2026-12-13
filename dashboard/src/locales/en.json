@@ -6797,6 +6797,18 @@
     },
     "menuHint": "↑↓ navigate · Enter confirm · Esc close"
   },
+  "billingAdmin": {
+    "tabs": {
+      "wallets": "Wallets",
+      "orders": "Orders",
+      "cards": "Cards",
+      "holds": "Unsettled",
+      "pricing": "Pricing",
+      "reconcile": "Reconciliation"
+    },
+    "pricingHint": "Sell prices, cost, cache read/write, and hold caps used when a call is settled. Campaign pricing only chooses which models a gift card may use.",
+    "reconcileHint": "Wallet conservation across paid, bonus, promo, and comp, plus the debt side and the global total. The campaign board counts one gift-card campaign only."
+  },
   "pageShell": {
     "experts": {
       "title": "Experts",
@@ -6893,6 +6905,14 @@
     "adminPromos": {
       "title": "Campaigns and credit",
       "subtitle": "Gift-card campaigns, reconciliation, model prices, and SMS"
+    },
+    "wallet": {
+      "title": "Wallet",
+      "subtitle": "Balance, online top-up, prepaid cards, and monthly statements"
+    },
+    "adminBilling": {
+      "title": "Wallet and finance",
+      "subtitle": "User wallets, recharge orders, prepaid cards, and model prices. Gift-card campaigns stay under Campaigns and credit"
     },
     "adminUpdates": {
       "title": "Updates",

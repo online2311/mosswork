@@ -277,6 +277,12 @@ def mark_settlement_failed(
             """,
             (json.dumps(usage, ensure_ascii=False, sort_keys=True), error[:500], ts, hold_id),
         )
+        linked = conn.execute(
+            "SELECT usage_log_id FROM credit_holds WHERE id = ?",
+            (hold_id,),
+        ).fetchone()
+        if linked is not None and linked["usage_log_id"] is not None:
+            _sync_usage_log(conn, int(linked["usage_log_id"]))
 
 
 def record_legacy_failure(

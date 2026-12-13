@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -1684,3 +1685,620 @@ def test_phone_claim_savepoint_keeps_one_user(tmp_path: Path) -> None:
         conn.execute("RELEASE SAVEPOINT claim_phone_user")
         row = conn.execute("SELECT id FROM users WHERE phone = ?", (phone,)).fetchone()
         assert int(row["id"]) == winner
+
+
+def _race(calls: list) -> tuple[list, list[BaseException]]:
+    results: list[object] = [None] * len(calls)
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(len(calls))
+
+    def run(index: int, fn: object) -> None:
+        try:
+            barrier.wait(timeout=5)
+            results[index] = fn()  # type: ignore[operator]
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(i, fn)) for i, fn in enumerate(calls)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    return results, errors
+
+
+def test_a31_redeemed_return_requires_the_account_name(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    owner = _user(pool, "SameName")
+    _enable(pool, owner)
+    cards = CardService(pool, pepper=b"pepper")
+    created = cards.create_batch(
+        face_value_micro=1_000_000,
+        sale_price_micro=800_000,
+        quantity=1,
+        brand_code="1234",
+        sales_channel="direct",
+        actor_id=admin,
+    )
+    exported = cards.export_batch(int(created["id"]), actor_id=admin)
+    number = exported["pins"][0]["card_no"]
+    pin = exported["pins"][0]["pin"]
+    cards.stock_out(
+        int(created["id"]),
+        card_no_from=number,
+        card_no_to=number,
+        receiver="desk",
+        amount_received_micro=800_000,
+        actor_id=admin,
+        approver_id=None,
+    )
+    cards.redeem(user_id=owner, card_no=number, pin=pin, client_ip="10.9.9.9")
+    with pytest.raises(MossworkError) as denied:
+        cards.register_return(
+            card_no=number,
+            actor_id=admin,
+            identity_verified=True,
+            payee_name="别人",
+            payout_method="original",
+        )
+    assert denied.value.code is ErrorCode.CARD_STATE_INVALID
+    returned = cards.register_return(
+        card_no=number,
+        actor_id=admin,
+        identity_verified=True,
+        payee_name="samename",
+        payout_method="original",
+    )
+    assert returned["status"] == "refund_requested"
+    with pool.connect() as conn:
+        audit = conn.execute(
+            "SELECT payload FROM audit_log WHERE action = 'credits.cards.return' AND target = ?",
+            (number,),
+        ).fetchone()
+    payload = json.loads(audit["payload"])
+    assert payload["same_name"] is True
+    assert payload["account_name"] == "SameName"
+
+
+def test_a31_void_unredeemed_card_writes_prepaid_reversal(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    owner = _user(pool, "holder")
+    _enable(pool, owner)
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=owner,
+            amount=1_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+    before = wallet_summary(pool, owner)["available_micro_cny"]
+    cards = CardService(pool, pepper=b"pepper")
+    created = cards.create_batch(
+        face_value_micro=2_000_000,
+        sale_price_micro=1_500_000,
+        quantity=1,
+        brand_code="1234",
+        sales_channel="direct",
+        actor_id=admin,
+    )
+    exported = cards.export_batch(int(created["id"]), actor_id=admin)
+    number = exported["pins"][0]["card_no"]
+    cards.set_status(number, "voided", actor_id=admin)
+    assert wallet_summary(pool, owner)["available_micro_cny"] == before
+    with pool.connect() as conn:
+        audit = conn.execute(
+            "SELECT payload FROM audit_log WHERE action = 'credits.cards.prepaid_reversal'"
+        ).fetchone()
+    payload = json.loads(audit["payload"])
+    assert payload["direction"] == "reversal"
+    assert payload["sale_micro_cny"] == 1_500_000
+    assert payload["discount_micro_cny"] == 500_000
+
+
+def test_a24_card_revenue_splits_discount_and_recognition(tmp_path: Path) -> None:
+    from octop.infra.credits.cards import card_revenue_summary
+
+    pool, admin = _db(tmp_path)
+    owner = _user(pool, "buyer")
+    _enable(pool, owner)
+    cards = CardService(pool, pepper=b"pepper")
+    created = cards.create_batch(
+        face_value_micro=1_000_000,
+        sale_price_micro=800_000,
+        quantity=2,
+        brand_code="1234",
+        sales_channel="direct",
+        actor_id=admin,
+    )
+    exported = cards.export_batch(int(created["id"]), actor_id=admin)
+    numbers = sorted(item["card_no"] for item in exported["pins"])
+    first = next(item for item in exported["pins"] if item["card_no"] == numbers[0])
+    cards.stock_out(
+        int(created["id"]),
+        card_no_from=numbers[0],
+        card_no_to=numbers[1],
+        receiver="desk",
+        amount_received_micro=1_600_000,
+        actor_id=admin,
+        approver_id=None,
+    )
+    cards.redeem(user_id=owner, card_no=first["card_no"], pin=first["pin"], client_ip="10.1.1.9")
+    report = card_revenue_summary(pool)
+    assert report["recognized_sale_micro_cny"] == 800_000
+    assert report["deferred_sale_micro_cny"] == 800_000
+    assert report["unredeemed_face_micro_cny"] == 1_000_000
+    assert report["discount_micro_cny"] == 400_000
+    assert report["redeemed_count"] == 1
+    assert report["unredeemed_count"] == 1
+    overview = reconciliation_overview(pool, campaign_id=None, start=None, end=None)
+    assert overview["card_revenue"]["recognized_sale_micro_cny"] == 800_000
+
+
+def test_a14_partial_failed_usage_log(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "partial")
+    _enable(pool, user_id)
+    _price(pool, admin)
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=5_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+        conn.execute(
+            "INSERT INTO agents(agent_id, user_id, name, enabled, created_at, updated_at) "
+            "VALUES ('agt-partial', ?, 'a', 1, 1, 1)",
+            (user_id,),
+        )
+        conn.execute(
+            "INSERT INTO usage_log(ts, agent_id, user_id) VALUES (1, 'agt-partial', ?)",
+            (user_id,),
+        )
+        usage_id = int(conn.execute("SELECT id FROM usage_log").fetchone()[0])
+    first = place_hold(
+        pool, user_id=user_id, request_id="p-a", kind="model", model_ref="demo/m", amount=50_000
+    )
+    second = place_hold(
+        pool, user_id=user_id, request_id="p-b", kind="model", model_ref="demo/m", amount=50_000
+    )
+    assert first and second
+    settle_hold(pool, int(first), {"output_tokens": 1000}, usage_log_id=usage_id)
+    with pool.transaction() as conn:
+        conn.execute(
+            "UPDATE credit_holds SET usage_log_id = ? WHERE id = ?",
+            (usage_id, int(second)),
+        )
+    mark_settlement_failed(pool, int(second), usage={"output_tokens": 1}, error="upstream")
+    with pool.connect() as conn:
+        status = conn.execute(
+            "SELECT billing_status FROM usage_log WHERE id = ?",
+            (usage_id,),
+        ).fetchone()
+    assert status["billing_status"] == "partial_failed"
+
+
+def test_a20_concurrent_credit_posts_principal_once(tmp_path: Path) -> None:
+    pool, _admin = _db(tmp_path)
+    user_id = _user(pool, "once")
+    _enable(pool, user_id)
+    service = RechargeService(pool)
+    order = service.create_online(
+        user_id=user_id, amount_micro=10_000_000, provider="mock", idempotency_key="a20"
+    )
+    with pool.transaction() as conn:
+        conn.execute(
+            "UPDATE recharge_orders SET status = 'paid' WHERE id = ?",
+            (int(order["id"]),),
+        )
+
+    def credit() -> object:
+        return service.credit(int(order["id"]), actor="race")
+
+    _results, errors = _race([credit, credit])
+    assert not any(not isinstance(item, MossworkError) for item in errors)
+    assert wallet_summary(pool, user_id)["available_micro_cny"] == 10_000_000
+
+
+def test_a15_concurrent_settle_charges_once(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "settle-once")
+    _enable(pool, user_id)
+    _price(pool, admin)
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=5_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+    hold_id = place_hold(
+        pool, user_id=user_id, request_id="a15", kind="model", model_ref="demo/m", amount=50_000
+    )
+    assert hold_id
+
+    def settle() -> object:
+        return settle_hold(pool, int(hold_id), {"output_tokens": 1000})
+
+    _race([settle, settle])
+    with pool.connect() as conn:
+        charged = conn.execute(
+            "SELECT COALESCE(SUM(-delta_micro_cny), 0) AS total FROM credit_ledger "
+            "WHERE user_id = ? AND kind = 'consume'",
+            (user_id,),
+        ).fetchone()
+        rows = conn.execute(
+            "SELECT COUNT(*) AS n FROM credit_holds WHERE id = ? AND status = 'settled'",
+            (hold_id,),
+        ).fetchone()
+    assert int(rows["n"]) == 1
+    assert int(charged["total"]) == 1000
+    summary = wallet_summary(pool, user_id)
+    assert summary["available_micro_cny"] + summary["reserved_micro_cny"] + 1000 == 5_000_000
+
+
+def test_a28_concurrent_refund_approval_debits_once(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "refund-race")
+    reviewer = _user(pool, "refund-reviewer")
+    _enable(pool, user_id)
+    service = RechargeService(pool)
+    order = service.create_offline(
+        user_id=user_id,
+        principal_micro=10_000_000,
+        paid_micro=10_000_000,
+        method="bank_transfer",
+        payment_ref="rf-race",
+        payer_name="甲",
+        proof_file_ids=["proof"],
+        idempotency_key="a28-order",
+        actor_id=admin,
+    )
+    service.confirm_paid(int(order["id"]), actor_id=reviewer)
+    requested = service.request_refund(
+        int(order["id"]),
+        amount_micro=1_000_000,
+        reason="customer return",
+        actor_id=admin,
+        idempotency_key="a28-refund",
+        payout_method="offline",
+        identity_verified=True,
+        payee_name="甲",
+    )
+
+    def approve() -> object:
+        return service.approve_refund(int(requested["id"]), actor_id=reviewer)
+
+    _race([approve, approve])
+    summary = wallet_summary(pool, user_id)
+    assert summary["available_micro_cny"] == 9_000_000
+
+
+def test_a29_freeze_and_hold_keep_balance(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    del admin
+    user_id = _user(pool, "freeze-race")
+    _enable(pool, user_id)
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=1_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+
+    def freeze() -> None:
+        with pool.transaction() as conn:
+            conn.execute(
+                "UPDATE credit_accounts SET status = 'frozen' WHERE user_id = ?",
+                (user_id,),
+            )
+
+    def hold() -> object:
+        return place_hold(
+            pool,
+            user_id=user_id,
+            request_id="a29",
+            kind="model",
+            model_ref="demo/m",
+            amount=50_000,
+        )
+
+    _race([freeze, hold])
+    summary = wallet_summary(pool, user_id)
+    with pool.connect() as conn:
+        remaining = conn.execute(
+            "SELECT COALESCE(SUM(remaining_micro_cny), 0) AS total FROM credit_grants WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    assert int(remaining["total"]) == 1_000_000
+    assert summary["reserved_micro_cny"] in {0, 50_000}
+
+
+def test_a36_concurrent_redeem_credits_once(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    owner = _user(pool, "redeemer")
+    _enable(pool, owner)
+    cards = CardService(pool, pepper=b"pepper")
+    created = cards.create_batch(
+        face_value_micro=1_000_000,
+        sale_price_micro=1_000_000,
+        quantity=1,
+        brand_code="1234",
+        sales_channel="gift",
+        actor_id=admin,
+    )
+    exported = cards.export_batch(int(created["id"]), actor_id=admin)
+    number = exported["pins"][0]["card_no"]
+    pin = exported["pins"][0]["pin"]
+    cards.stock_out(
+        int(created["id"]),
+        card_no_from=number,
+        card_no_to=number,
+        receiver="desk",
+        amount_received_micro=0,
+        actor_id=admin,
+        approver_id=None,
+    )
+
+    def redeem() -> object:
+        return cards.redeem(user_id=owner, card_no=number, pin=pin, client_ip="10.8.8.8")
+
+    _race([redeem, redeem])
+    assert wallet_summary(pool, owner)["available_micro_cny"] == 1_000_000
+
+
+def test_a37_paid_after_close_survives_amount_mismatch(tmp_path: Path) -> None:
+    pool, _admin = _db(tmp_path)
+    user_id = _user(pool, "closed")
+    _enable(pool, user_id)
+    service = RechargeService(pool)
+    order = service.create_online(
+        user_id=user_id, amount_micro=10_000_000, provider="mock", idempotency_key="a37"
+    )
+    with pool.transaction() as conn:
+        conn.execute(
+            "UPDATE recharge_orders SET status = 'closed' WHERE id = ?",
+            (int(order["id"]),),
+        )
+    body = json.dumps(
+        {
+            "event_id": "late-1",
+            "order_no": order["order_no"],
+            "amount_micro_cny": 1,
+            "currency": "CNY",
+            "paid": True,
+        }
+    ).encode()
+    signature = hmac.new(b"test-secret", body, hashlib.sha256).hexdigest()
+    result = apply_webhook(
+        pool, "mock", {"X-Mock-Signature": signature}, body, secret=b"test-secret"
+    )
+    assert result["result"] == "paid_after_close"
+    assert wallet_summary(pool, user_id)["available_micro_cny"] == 0
+    with pool.connect() as conn:
+        stored = conn.execute(
+            "SELECT result FROM payment_webhook_events WHERE event_id = 'late-1'"
+        ).fetchone()
+    assert stored["result"] == "paid_after_close"
+
+
+def test_a38_refund_cannot_exceed_remaining_principal(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "cap")
+    reviewer = _user(pool, "cap-reviewer")
+    _enable(pool, user_id)
+    service = RechargeService(pool)
+    order = service.create_offline(
+        user_id=user_id,
+        principal_micro=2_000_000,
+        paid_micro=2_000_000,
+        method="cash",
+        payment_ref="a38",
+        payer_name="甲",
+        proof_file_ids=["proof"],
+        idempotency_key="a38-order",
+        actor_id=admin,
+    )
+    service.confirm_paid(int(order["id"]), actor_id=reviewer)
+    with pytest.raises(MossworkError) as denied:
+        service.request_refund(
+            int(order["id"]),
+            amount_micro=3_000_000,
+            reason="too much money",
+            actor_id=admin,
+            idempotency_key="a38-refund",
+            payout_method="offline",
+            identity_verified=True,
+            payee_name="甲",
+        )
+    assert denied.value.code is ErrorCode.REFUND_EXCEEDS_REFUNDABLE
+    assert wallet_summary(pool, user_id)["available_micro_cny"] == 2_000_000
+
+
+def test_a45_release_and_settle_do_not_double_charge(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "plugin-race")
+    _enable(pool, user_id)
+    upsert_pricing(
+        pool,
+        model_ref="plugin:video",
+        input_micro=0,
+        output_micro=0,
+        cache_read_micro=0,
+        cache_write_micro=0,
+        effective_from=1,
+        enabled=True,
+        actor_id=admin,
+        unit="second",
+        unit_price_micro=100_000,
+    )
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=2_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+    hold_id = begin_plugin_hold(pool, user_id, "video", 5)
+    assert hold_id
+
+    def release() -> object:
+        return release_hold(pool, int(hold_id))
+
+    def settle() -> object:
+        return settle_hold(pool, int(hold_id), {"units": 3})
+
+    _race([release, settle])
+    summary = wallet_summary(pool, user_id)
+    with pool.connect() as conn:
+        charged = conn.execute(
+            "SELECT COALESCE(SUM(-delta_micro_cny), 0) AS total FROM credit_ledger "
+            "WHERE user_id = ? AND kind = 'consume'",
+            (user_id,),
+        ).fetchone()
+    consumed = int(charged["total"])
+    assert consumed in {0, 300_000}
+    assert summary["reserved_micro_cny"] == 0
+    assert summary["available_micro_cny"] + consumed == 2_000_000
+
+
+def test_a47_concurrent_confirm_credits_once(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    reviewer = _user(pool, "confirmer")
+    user_id = _user(pool, "offline-race")
+    _enable(pool, user_id)
+    service = RechargeService(pool)
+    order = service.create_offline(
+        user_id=user_id,
+        principal_micro=5_000_000,
+        paid_micro=5_000_000,
+        method="bank_transfer",
+        payment_ref="a47",
+        payer_name="甲",
+        proof_file_ids=["proof"],
+        idempotency_key="a47-order",
+        actor_id=admin,
+    )
+
+    def confirm() -> object:
+        return service.confirm_paid(int(order["id"]), actor_id=reviewer)
+
+    _race([confirm, confirm])
+    assert wallet_summary(pool, user_id)["available_micro_cny"] == 5_000_000
+
+
+def test_a48_concurrent_refund_request_is_idempotent(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    reviewer = _user(pool, "req-reviewer")
+    user_id = _user(pool, "req-user")
+    _enable(pool, user_id)
+    service = RechargeService(pool)
+    order = service.create_offline(
+        user_id=user_id,
+        principal_micro=4_000_000,
+        paid_micro=4_000_000,
+        method="cash",
+        payment_ref="a48",
+        payer_name="甲",
+        proof_file_ids=["proof"],
+        idempotency_key="a48-order",
+        actor_id=admin,
+    )
+    service.confirm_paid(int(order["id"]), actor_id=reviewer)
+
+    def request() -> object:
+        return service.request_refund(
+            int(order["id"]),
+            amount_micro=1_000_000,
+            reason="duplicate click",
+            actor_id=admin,
+            idempotency_key="a48-refund",
+            payout_method="offline",
+            identity_verified=True,
+            payee_name="甲",
+        )
+
+    _race([request, request])
+    with pool.connect() as conn:
+        count = conn.execute("SELECT COUNT(*) AS n FROM credit_refunds").fetchone()
+    assert int(count["n"]) == 1
+    assert wallet_summary(pool, user_id)["available_micro_cny"] == 4_000_000
+
+
+def test_a51_concurrent_phone_claim_keeps_one_user(tmp_path: Path) -> None:
+    from octop.infra.promos.service import PromoService
+
+    pool, _admin = _db(tmp_path)
+    service = PromoService(pool)
+    phone = "13900139000"
+
+    def claim() -> object:
+        with pool.transaction() as conn:
+            return service._user_for_phone(
+                conn,
+                phone=phone,
+                display_name=None,
+                role="external_event_user",
+                now=1,
+            )
+
+    results, errors = _race([claim, claim])
+    assert errors == []
+    ids = {int(item[0]) for item in results if isinstance(item, tuple)}
+    assert len(ids) == 1
+    with pool.connect() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM users WHERE phone = ?",
+            (phone,),
+        ).fetchone()
+    assert int(count["n"]) == 1
+
+
+def test_token_estimate_includes_system_prompt_and_tools() -> None:
+    from octop.infra.agents.middleware.token_quota import _estimate_request_tokens
+
+    class _Message:
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+    class _Request:
+        def __init__(self, *, system: str | None, tools: list[object] | None) -> None:
+            self.messages = [_Message("hi")]
+            self.system_message = system
+            self.tools = tools
+            self.model_settings = {"max_tokens": 128}
+
+    with_context, output = _estimate_request_tokens(
+        _Request(
+            system="system prompt " + ("规则" * 80), tools=[{"name": "search", "q": "x" * 200}]
+        )
+    )
+    bare, _same = _estimate_request_tokens(_Request(system=None, tools=None))
+    assert output == 128
+    assert with_context > bare

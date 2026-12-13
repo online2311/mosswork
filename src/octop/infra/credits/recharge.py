@@ -591,8 +591,6 @@ class RechargeService:
                 raise MossworkError(
                     ErrorCode.RECHARGE_STATE_INVALID, "order is not refundable", status=409
                 )
-            if debt_blocks(conn, int(order["user_id"])) and not identity_verified:
-                pass
             allowed = self.refundable(conn, order)
             if amount_micro > allowed:
                 raise MossworkError(
