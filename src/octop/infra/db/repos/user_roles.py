@@ -18,7 +18,10 @@ from octop.infra.utils.ulid import new_ulid
 
 ADMIN_USER_ROLE_ID = "admin"
 SEEDED_USER_ROLE_ID = "user"
-BUILTIN_USER_ROLE_IDS = frozenset({ADMIN_USER_ROLE_ID, SEEDED_USER_ROLE_ID})
+EXTERNAL_EVENT_USER_ROLE_ID = "external_event_user"
+BUILTIN_USER_ROLE_IDS = frozenset(
+    {ADMIN_USER_ROLE_ID, SEEDED_USER_ROLE_ID, EXTERNAL_EVENT_USER_ROLE_ID}
+)
 
 
 def parse_string_list(raw: object) -> builtins.list[str]:
@@ -115,6 +118,10 @@ class UserRoleRow:
     def is_admin(self) -> bool:
         return self.user_role_id == ADMIN_USER_ROLE_ID
 
+    @property
+    def is_immutable(self) -> bool:
+        return self.user_role_id in {ADMIN_USER_ROLE_ID, EXTERNAL_EVENT_USER_ROLE_ID}
+
     def policy_value(self, name: str) -> str | None:
         for key, value in self.policies:
             if key == name:
@@ -130,7 +137,8 @@ class UserRoleRepo:
         with self._db.connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM user_role ORDER BY "
-                "CASE user_role_id WHEN 'admin' THEN 0 WHEN 'user' THEN 1 ELSE 2 END, "
+                "CASE user_role_id WHEN 'admin' THEN 0 WHEN 'user' THEN 1 "
+                "WHEN 'external_event_user' THEN 2 ELSE 3 END, "
                 "user_role_name, id"
             ).fetchall()
         return map_rows(rows, UserRoleRow)

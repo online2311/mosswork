@@ -1,0 +1,94 @@
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.lookup {
+  padding: 12px 16px;
+  border: 1px solid var(--fn-border-primary);
+  border-radius: var(--fn-radius-md, 8px);
+  background: var(--fn-bg-container);
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.kpiGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  gap: 12px;
+}
+
+.kpi {
+  padding: 14px 16px;
+  border: 1px solid var(--fn-border-primary);
+  border-radius: var(--fn-radius-md, 8px);
+  background: var(--fn-bg-container);
+}
+
+.kpiLabel {
+  margin: 0;
+  color: var(--fn-text-tertiary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.kpiValue {
+  margin: 6px 0 0;
+  color: var(--fn-text-primary);
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+}
+
+.kpiUnit {
+  margin-left: 4px;
+  color: var(--fn-text-tertiary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.hint {
+  margin: 0;
+  color: var(--fn-text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.amountPos {
+  color: var(--fn-color-success);
+  font-variant-numeric: tabular-nums;
+}
+
+.amountNeg {
+  color: var(--fn-text-danger);
+  font-variant-numeric: tabular-nums;
+}
+
+.secretNote {
+  margin: -8px 0 0;
+  color: var(--fn-text-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}

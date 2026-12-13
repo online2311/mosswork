@@ -102,6 +102,70 @@ func (a *App) LoginCompany(ctx context.Context, input company.LoginInput) error 
 	return nil
 }
 
+func (a *App) SendCompanyPhoneCode(ctx context.Context, address, phone, captchaToken string) error {
+	if err := a.requireLoginPanel(ctx); err != nil {
+		return errors.WithStack(err)
+	}
+	return errors.WithStack(a.newCompanyClient().SendPhoneCode(ctx, address, phone, captchaToken))
+}
+
+func (a *App) ConsumeCompanyHandoff(ctx context.Context, address, token string) (company.PhoneHandoff, error) {
+	if err := a.requireLoginPanel(ctx); err != nil {
+		return company.PhoneHandoff{}, errors.WithStack(err)
+	}
+	return a.newCompanyClient().ConsumeHandoff(ctx, address, token)
+}
+
+func (a *App) LoginCompanyPhone(ctx context.Context, address, phone, code string, remember bool) error {
+	if err := a.requireLoginPanel(ctx); err != nil {
+		return errors.WithStack(err)
+	}
+	if !a.loginBusy.CompareAndSwap(false, true) {
+		return errors.New("正在登录，请稍候 / Sign in already in progress")
+	}
+	defer a.loginBusy.Store(false)
+	client := a.newCompanyClient()
+	base, result, err := client.PhoneLogin(ctx, address, phone, code)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	if err = a.rememberCompany(base, client, true); err != nil {
+		return errors.WithStack(err)
+	}
+	if err = a.store.saveCompanyLogin(base, remember, false); err != nil {
+		return errors.WithStack(err)
+	}
+	var nonce [24]byte
+	if _, err = rand.Read(nonce[:]); err != nil {
+		return errors.WithStack(err)
+	}
+	target, err := a.companyUIEntry(base, hex.EncodeToString(nonce[:]))
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	a.companyMu.Lock()
+	pageOrigin := a.companyPageOriginLocked()
+	a.companyMu.Unlock()
+	a.loginMu.Lock()
+	a.loginVisible = false
+	a.loginSession = &loginHandoff{Origin: pageOrigin, Nonce: hex.EncodeToString(nonce[:]), Token: result.AccessToken, Remember: remember, expires: time.Now().Add(30 * time.Second)}
+	pending := a.loginSession
+	a.loginMu.Unlock()
+	a.showDashboard(target)
+	time.AfterFunc(30*time.Second, func() {
+		a.loginMu.Lock()
+		pendingStillActive := a.loginSession == pending
+		if pendingStillActive {
+			a.loginSession = nil
+		}
+		a.loginMu.Unlock()
+		if pendingStillActive {
+			a.showLogin(false)
+		}
+	})
+	return nil
+}
+
 // The dashboard owns its account session on the existing per-company origin.
 // The native bridge receives only the destination and the startup preference.
 func (a *App) OpenCompanyAccountLogin(ctx context.Context, address string, remember bool) error {

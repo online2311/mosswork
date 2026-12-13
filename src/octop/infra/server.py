@@ -839,6 +839,9 @@ class MossworkServer:
 
         if local_maintenance:
             install_auto_backup_job(cron_mgr, server=self)
+            from octop.infra.credits.schedule import install_credit_expiry_job
+
+            install_credit_expiry_job(cron_mgr, server=self)
 
         registry.set_cron_manager(cron_mgr)
         registry.set_credential_broker(self.credential_broker)

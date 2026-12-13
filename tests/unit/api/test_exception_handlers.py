@@ -49,8 +49,9 @@ async def test_mosswork_error_5xx_is_logged(client: httpx.AsyncClient) -> None:
     args, kwargs = mock_logger.error.call_args
     rendered = args[0] % args[1:]
     assert "INTERNAL_ERROR" in rendered
-    assert "jwt secret missing" in rendered
-    assert kwargs.get("exc_info") is not None
+    exc_info = kwargs.get("exc_info")
+    assert exc_info is not None
+    assert "jwt secret missing" in str(exc_info[1])
 
 
 async def test_mosswork_error_4xx_is_not_logged(client: httpx.AsyncClient) -> None:

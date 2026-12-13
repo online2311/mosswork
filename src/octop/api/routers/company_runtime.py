@@ -20,6 +20,8 @@ from octop.infra.company_runtime import (
     SNAPSHOT_PROTOCOL_HEADER,
 )
 from octop.infra.company_runtime.connector_broker import ConnectorBroker
+from octop.infra.credits.billing import settle_plugin_call
+from octop.infra.credits.guards import guard_company_capability
 from octop.infra.company_runtime.service import (
     CompanyRuntimeService,
     authenticate_company_device,
@@ -215,6 +217,7 @@ async def connector_call(
     body: ConnectorCall,
     svc: CompanyRuntimeService = Depends(service),
 ) -> Any:
+    await guard_company_capability(svc, "connector")
     task = await svc.task(task_id, active=True)
     return await _connector_broker(svc).call_tool(
         task,
@@ -457,6 +460,7 @@ class KnowledgeRequest(Document):
 async def knowledge(
     task_id: str, body: KnowledgeRequest, svc: CompanyRuntimeService = Depends(service)
 ) -> Any:
+    await guard_company_capability(svc, "knowledge")
     return {"content": await svc.knowledge(task_id, body.model_dump())}
 
 
@@ -535,7 +539,10 @@ async def generate_video(
 ) -> Any:
     from octop.infra.company_runtime.media import generate
 
-    return await generate(svc, task_id, body.model_dump(), kind="video")
+    await guard_company_capability(svc, "image")
+    result = await generate(svc, task_id, body.model_dump(), kind="video")
+    await offload(settle_plugin_call, svc.services.db, user_id=svc.owner, plugin="image")
+    return result
 
 
 @router.post(
@@ -548,7 +555,10 @@ async def generate_image(
 ) -> Any:
     from octop.infra.company_runtime.media import generate
 
-    return await generate(svc, task_id, body.model_dump())
+    await guard_company_capability(svc, "image")
+    result = await generate(svc, task_id, body.model_dump())
+    await offload(settle_plugin_call, svc.services.db, user_id=svc.owner, plugin="image")
+    return result
 
 
 @router.get(

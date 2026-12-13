@@ -33,6 +33,7 @@ _SLIDING_RENEW_REMAINING_FRACTION = 1 / 3
 
 # Paths that bypass JWT middleware (setup wizard, health, login).
 _JWT_EXEMPT_PREFIXES = (
+    "/api/public/events/",
     "/api/company-runtime/",
     "/api/setup/",
     "/api/health/",
@@ -45,6 +46,10 @@ _JWT_EXEMPT_EXACT = (
     "/api/health",
     "/api/auth/login",
     "/api/auth/captcha",
+    "/api/auth/phone/captcha",
+    "/api/auth/phone/send-code",
+    "/api/auth/phone/login",
+    "/api/auth/phone/handoff",
     "/api/auth/client-downloads",
     "/api/auth/client-downloads/windows",
     "/api/auth/client-downloads/macos",

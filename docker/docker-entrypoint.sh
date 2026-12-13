@@ -45,8 +45,43 @@ mosswork_random_password() {
 
 DEFAULT_PASSWORD="${MOSSWORK_DEFAULT_PASSWORD:-}"
 
-if [ ! -f "$DB_FILE" ]; then
+# PostgreSQL never creates mosswork.db. Probe the users table instead of
+# treating a missing SQLite file as "first boot" on every container restart.
+postgres_initialized() {
+    python - <<'PY'
+import sys
+
+from octop.config import load_config
+from octop.infra.db.bootstrap import control_plane_has_user
+from octop.infra.db.factory import open_database
+from octop.infra.utils.paths import PathLayout
+
+paths = PathLayout.from_env()
+try:
+    db = open_database(load_config(paths.config), paths)
+except Exception:
+    sys.exit(1)
+try:
+    sys.exit(0 if control_plane_has_user(db) else 1)
+finally:
+    db.close()
+PY
+}
+
+SHOULD_INIT=0
+if [ -n "${MOSSWORK_DATABASE_URL:-}" ]; then
+    if postgres_initialized; then
+        echo "[entrypoint] PostgreSQL 已有用户，跳过 mosswork init。"
+    else
+        echo "[entrypoint] PostgreSQL 尚未初始化，正在执行 mosswork init..."
+        SHOULD_INIT=1
+    fi
+elif [ ! -f "$DB_FILE" ]; then
     echo "[entrypoint] 首次启动，正在初始化 mosswork..."
+    SHOULD_INIT=1
+fi
+
+if [ "$SHOULD_INIT" -eq 1 ]; then
 
     if [ -z "$DEFAULT_PASSWORD" ]; then
         DEFAULT_PASSWORD="$(mosswork_random_password)"
@@ -54,6 +89,7 @@ if [ ! -f "$DB_FILE" ]; then
     fi
 
     init_log="$(mktemp)"
+    init_skipped=0
     run_init() {
         mosswork init \
             --yes \
@@ -73,14 +109,22 @@ if [ ! -f "$DB_FILE" ]; then
                 exit 1
             fi
         else
-            cat "$init_log" >&2 || true
-            rm -f "$init_log"
-            echo "[entrypoint] 初始化失败（不是密码策略问题）。若数据目录已有文件但没有 mosswork.db，请检查卷挂载。" >&2
-            exit 1
+            if [ -n "${MOSSWORK_DATABASE_URL:-}" ] && grep -qiE 'username .+ already exists|already exists and is not empty' "$init_log"; then
+                init_skipped=1
+                echo "[entrypoint] PostgreSQL 已初始化，跳过重复创建管理员。"
+            else
+                cat "$init_log" >&2 || true
+                rm -f "$init_log"
+                echo "[entrypoint] 初始化失败（不是密码策略问题）。若数据目录已有文件但没有 mosswork.db，请检查卷挂载。" >&2
+                exit 1
+            fi
         fi
     fi
     rm -f "$init_log"
 
+    if [ "$init_skipped" -eq 1 ]; then
+        echo "[entrypoint] 保留已有管理员凭据，不重写 $CREDENTIAL_FILE。"
+    else
     cat > "$CREDENTIAL_FILE" << EOF
 mosswork Login Credential
 ======================
@@ -97,6 +141,7 @@ If you changed the password inside the Web console, that password wins.
 EOF
     chmod 600 "$CREDENTIAL_FILE"
     echo "[entrypoint] 凭据已保存至: $CREDENTIAL_FILE"
+    fi
 fi
 
 if [ $# -eq 0 ]; then

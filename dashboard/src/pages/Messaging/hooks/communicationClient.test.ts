@@ -136,6 +136,23 @@ describe("communication synchronization", () => {
     client.stop();
     expect(client.state.presence).toBeNull();
   });
+  it("stops messaging sync when the communication service is disabled", async () => {
+    vi.mocked(communicationApi.snapshot).mockResolvedValue({
+      snapshot_id: "",
+      until_seq: "0",
+      cursor: "0",
+      chunk_count: 0,
+      enabled: false,
+    });
+    await boot();
+    expect(client.state.phase).toBe("idle");
+    expect(client.state.error).toBeNull();
+    expect(communicationApi.conversations).not.toHaveBeenCalled();
+    expect(communicationApi.sync).not.toHaveBeenCalled();
+    vi.mocked(communicationApi.snapshot).mockClear();
+    await client.synchronize();
+    expect(communicationApi.snapshot).not.toHaveBeenCalled();
+  });
   it("connects contacts-only users without loading messaging data", async () => {
     client = new CommunicationClient("1:session", true, false);
     vi.mocked(connectCommunicationRealtime).mockClear();

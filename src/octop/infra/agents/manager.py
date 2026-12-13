@@ -3288,9 +3288,21 @@ class AgentManager:
         setter = getattr(agent, "set_tools_disabled", None)
         if callable(setter):
             from octop.infra.backend.isolation import HOST_TOOLS, isolation_enabled
+            from octop.infra.credits.guards import (
+                EXTERNAL_EVENT_ROLE,
+                event_registration_denylist,
+            )
 
             if isolation_enabled():
                 disabled = set(disabled) | HOST_TOOLS
+            row = self._repos.agent_repo.get(agent_id)
+            owner = (
+                self._repos.user_repo.get(row.user_id)
+                if row is not None and row.user_id is not None
+                else None
+            )
+            if owner is not None and owner.role == EXTERNAL_EVENT_ROLE:
+                disabled = set(disabled) | event_registration_denylist()
             setter(disabled)
 
     def strip_team_host_runtime_tools(self, agent_id: str) -> None:
@@ -4216,6 +4228,7 @@ class AgentManager:
             ExecutionToolReceiptMiddleware,
         )
         from octop.infra.agents.middleware.expert_access import ExpertAccessMiddleware
+        from octop.infra.agents.middleware.external_event_tools import ExternalEventToolMiddleware
         from octop.infra.agents.middleware.history_roles import HistoryRolesMiddleware
         from octop.infra.agents.middleware.model_access import ModelAccessMiddleware
         from octop.infra.agents.middleware.mosswork_ui_offload import MossworkUiOffloadMiddleware
@@ -4250,6 +4263,7 @@ class AgentManager:
                 policy_repo=self._repos.user_policy_repo,
                 usage_repo=self._repos.usage_repo,
             ),
+            ExternalEventToolMiddleware(self._repos.db),
             ExecutionBudgetMiddleware(),
             ReasoningRequestMiddleware(),
             device_policy,
@@ -4461,19 +4475,24 @@ class AgentManager:
                 disabled = set(disabled) | {"ask_agent", "agent_list", "task"}
             if team_host:
                 disabled = set(host_tools_disabled(disabled))
-            from octop.infra.backend.isolation import HOST_TOOLS, isolation_enabled
+            from octop.infra.backend.isolation import HOST_TOOLS, host_mcp, isolation_enabled
+            from octop.infra.credits.guards import (
+                EXTERNAL_EVENT_ROLE,
+                event_registration_denylist,
+            )
 
+            owner = self._repos.user_repo.get(row.user_id) if row.user_id is not None else None
+            external_owner = owner is not None and owner.role == EXTERNAL_EVENT_ROLE
             if isolation_enabled():
                 disabled = set(disabled) | HOST_TOOLS
                 harness_cfg.acp_runners = {}
                 harness_cfg.acp_delegate_enabled = False
+            if isolation_enabled() or external_owner:
                 harness_cfg.mcp_server_configs = {
-                    key: value
-                    for key, value in mcp_server_configs.items()
-                    if isinstance(value, dict)
-                    and value.get("transport") != "stdio"
-                    and not value.get("command")
+                    key: value for key, value in mcp_server_configs.items() if not host_mcp(value)
                 }
+            if external_owner:
+                disabled = set(disabled) | event_registration_denylist()
             harness_cfg.tools_disabled = frozenset(disabled)
         applied = policy.apply_to_config(harness_cfg)
         applied = self._apply_team_host_config(applied, row)

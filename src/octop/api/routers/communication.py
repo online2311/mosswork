@@ -8,8 +8,9 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.responses import Response
 from starlette.websockets import WebSocketState
 from websockets.exceptions import WebSocketException
 
@@ -28,6 +29,17 @@ router = APIRouter()
 class RealtimeTicket(BaseModel):
     ticket: str = Field(description="One-use credential valid for at most 30 seconds")
     expires_at: int = Field(description="Ticket expiry as Unix seconds")
+
+
+def disabled_sync_snapshot() -> dict[str, Any]:
+    """Empty sync cursor used when the communication service is not configured."""
+    return {
+        "enabled": False,
+        "snapshot_id": "",
+        "until_seq": "0",
+        "cursor": "0",
+        "chunk_count": 0,
+    }
 
 
 def bridge(server: MossworkServer) -> CommunicationBridge:
@@ -104,9 +116,19 @@ async def forward(
     request: Request,
     user: User = Depends(current_user),
     server: MossworkServer = Depends(get_server),
-) -> StreamingResponse:
+) -> Response:
     session, _ = request_session(request, server)
     path = request.url.path.removeprefix("/api/im")
+    link = getattr(server, "communication", None)
+    if (
+        request.method == "POST"
+        and path == "/sync/snapshot"
+        and (link is None or not getattr(link, "enabled", False))
+    ):
+        return JSONResponse(
+            {"data": disabled_sync_snapshot()},
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
     limit = 50 << 20 if path.endswith("/content") else 64 << 10
 
     async def bounded_body() -> AsyncIterator[bytes]:

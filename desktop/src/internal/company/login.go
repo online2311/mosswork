@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -137,6 +138,45 @@ func (c *Client) LoginConfig(ctx context.Context, raw string) (CaptchaConfig, er
 	}
 	_, config, err := c.signInOptions(ctx, base, true)
 	return config, errors.WithStack(err)
+}
+
+type PhoneHandoff struct {
+	Phone       string `json:"phone"`
+	VoucherCode string `json:"voucher_code"`
+}
+
+func (c *Client) SendPhoneCode(ctx context.Context, address, phone, captchaToken string) error {
+	base, err := ServerAddress(address)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	body := map[string]string{"phone": strings.TrimSpace(phone), "purpose": "login", "captcha_token": captchaToken}
+	return errors.WithStack(c.authJSON(ctx, base, "/api/auth/phone/send-code", body, &struct{}{}))
+}
+
+func (c *Client) PhoneLogin(ctx context.Context, address, phone, code string) (string, LoginResult, error) {
+	var result LoginResult
+	base, err := ServerAddress(address)
+	if err != nil {
+		return "", result, errors.WithStack(err)
+	}
+	err = c.authJSON(ctx, base, "/api/auth/phone/login", map[string]string{
+		"phone": strings.TrimSpace(phone), "code": strings.TrimSpace(code),
+	}, &result)
+	if err == nil && result.AccessToken == "" {
+		err = errors.New("服务器未返回登录凭证 / Missing login session")
+	}
+	return base, result, errors.WithStack(err)
+}
+
+func (c *Client) ConsumeHandoff(ctx context.Context, address, token string) (PhoneHandoff, error) {
+	var handoff PhoneHandoff
+	base, err := ServerAddress(address)
+	if err != nil {
+		return handoff, errors.WithStack(err)
+	}
+	err = c.authJSON(ctx, base, "/api/auth/phone/handoff?handoff_token="+url.QueryEscape(token), nil, &handoff)
+	return handoff, errors.WithStack(err)
 }
 
 func (c *Client) Login(ctx context.Context, input LoginInput) (string, LoginResult, error) {

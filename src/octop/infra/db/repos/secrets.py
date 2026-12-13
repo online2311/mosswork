@@ -33,6 +33,14 @@ class SecretRepo:
             assert r is not None
             return bytes(r["v"])
 
+    def put(self, k: str, value: bytes) -> None:
+        with self._db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO secrets(k, v, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(k) DO UPDATE SET v = excluded.v, rotated_at = ?",
+                (k, value, now_ts(), now_ts()),
+            )
+
     def rotate(self, k: str, new_value: bytes) -> None:
         with self._db.transaction() as conn:
             conn.execute(

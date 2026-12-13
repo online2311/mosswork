@@ -66,6 +66,19 @@ def test_missing_peer_collapses_to_a_single_bucket():
     assert resolve_client_ip(_Request(peer="")) == UNKNOWN_CLIENT
 
 
+def test_trusted_proxy_reads_cloudflare_connecting_ip(monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "172.16.0.0/12")
+    request = _Request(peer="172.18.0.5", forwarded_for="203.0.113.8")
+    request.headers["cf-connecting-ip"] = "198.51.100.20"
+    assert resolve_client_ip(request) == "198.51.100.20"
+
+
+def test_untrusted_peer_ignores_cloudflare_header():
+    request = _Request(peer="203.0.113.7", forwarded_for="198.51.100.20")
+    request.headers["cf-connecting-ip"] = "198.51.100.20"
+    assert resolve_client_ip(request) == "203.0.113.7"
+
+
 def test_blank_header_entries_are_ignored():
     request = _Request(peer="127.0.0.1", forwarded_for=" , ")
     assert resolve_client_ip(request) == "127.0.0.1"

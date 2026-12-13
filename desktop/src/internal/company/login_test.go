@@ -133,3 +133,34 @@ func TestEmployeeLoginErrorsAreBoundedAndDoNotEchoSecrets(t *testing.T) {
 		})
 	}
 }
+
+func TestCompanyPhoneLoginAndHandoff(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/phone/send-code":
+			w.Write([]byte(`{"next_send_in":60,"expires_in":300}`))
+		case "/api/auth/phone/login":
+			w.Write([]byte(`{"access_token":"phone-session"}`))
+		case "/api/auth/phone/handoff":
+			if r.URL.Query().Get("handoff_token") != "ht_once" {
+				t.Error("missing handoff")
+			}
+			w.Write([]byte(`{"phone":"13800138000","voucher_code":"YSS-1"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := NewClient(t.TempDir())
+	if err := client.SendPhoneCode(context.Background(), server.URL, "13800138000", "mock-ok"); err != nil {
+		t.Fatal(err)
+	}
+	_, result, err := client.PhoneLogin(context.Background(), server.URL, "13800138000", "482910")
+	if err != nil || result.AccessToken != "phone-session" {
+		t.Fatal(result, err)
+	}
+	handoff, err := client.ConsumeHandoff(context.Background(), server.URL, "ht_once")
+	if err != nil || handoff.Phone != "13800138000" || handoff.VoucherCode != "YSS-1" {
+		t.Fatal(handoff, err)
+	}
+}

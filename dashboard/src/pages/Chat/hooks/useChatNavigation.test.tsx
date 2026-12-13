@@ -5,9 +5,12 @@ import type { ReactNode } from "react";
 import { useChatNavigation } from "./useChatNavigation";
 import type { Session } from "./useSessions";
 import { ConversationPageVisibility } from "../../../hooks/useConversationPageVisible";
+import { CurrentUserProvider } from "../../../hooks/useCurrentUser";
+import type { MossworkUser } from "../../../api/modules/auth";
 
 const navigateMock = vi.fn();
 const rebindMock = vi.fn().mockResolvedValue({});
+const markReadMock = vi.fn().mockResolvedValue(undefined);
 
 vi.mock("react-router-dom", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>(
@@ -27,7 +30,7 @@ vi.mock("../../../api/modules/mossworkThreads", () => ({
 
 vi.mock("../../../api/modules/mossworkAgents", () => ({
   mossworkAgentsApi: {
-    markRead: vi.fn().mockResolvedValue(undefined),
+    markRead: (...args: unknown[]) => markReadMock(...args),
   },
 }));
 
@@ -410,5 +413,59 @@ describe("useChatNavigation proactive session events", () => {
       expect(fetchSessions).toHaveBeenCalledWith("thr_open");
       expect(loadHistory).toHaveBeenCalledWith("thr_open");
     });
+  });
+});
+
+const eventUser = {
+  id: 7,
+  username: "guest",
+  role: "external_event_user",
+  display_name: null,
+  locale: "zh",
+} satisfies MossworkUser;
+
+describe("useChatNavigation event account", () => {
+  beforeEach(() => {
+    navigateMock.mockReset();
+    rebindMock.mockReset().mockResolvedValue({});
+    markReadMock.mockReset().mockResolvedValue(undefined);
+  });
+
+  function openChat() {
+    return renderHook(
+      () =>
+        useChatNavigation({
+          routeAgentId: "agent-a",
+          threadId: undefined,
+          resolvedAgentId: "agent-a",
+          activeThreadId: null,
+          sessions: [session("thr_ok")],
+          sessionsLoading: false,
+          prefillInputRef: { current: "" },
+          loadHistory: vi.fn().mockResolvedValue(undefined),
+          clearMessages: vi.fn(),
+          ensureThreadInList: vi.fn().mockResolvedValue("found"),
+          fetchSessions: vi.fn().mockResolvedValue([]),
+          refreshAgents: vi.fn().mockResolvedValue(undefined),
+        }),
+      {
+        wrapper: ({ children }) => (
+          <CurrentUserProvider user={eventUser} setUser={() => undefined}>
+            <MemoryRouter>{children}</MemoryRouter>
+          </CurrentUserProvider>
+        ),
+      },
+    );
+  }
+
+  it("opens the preferred thread without agent read or session rebind", async () => {
+    openChat();
+    await waitFor(() => {
+      expect(navigateMock).toHaveBeenCalledWith("/chat/agent-a/thr_ok", {
+        replace: true,
+      });
+    });
+    expect(rebindMock).not.toHaveBeenCalled();
+    expect(markReadMock).not.toHaveBeenCalled();
   });
 });

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import uuid
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import docker
 
+from octop.infra.execution.profiles import memory_bytes
 from octop.infra.utils.paths import PathLayout
 
 
@@ -69,7 +71,8 @@ def main() -> None:
         assert (
             cfg["NetworkMode"] == "none" and cfg["CapDrop"] == ["ALL"] and cfg["PidsLimit"] == 128
         )
-        assert not cfg["Privileged"] and cfg["Memory"] == 1073741824
+        expected_memory = memory_bytes(os.environ.get("MOSSWORK_SANDBOX_MEMORY", "1g"))
+        assert not cfg["Privileged"] and cfg["Memory"] == expected_memory
         assert a._container.attrs["Config"]["Healthcheck"]["Test"] == ["NONE"]
         checks.append("network disabled, capabilities dropped, resource limits applied")
         a.close()

@@ -19,6 +19,8 @@ vi.mock("../pages/Chat/hooks/useChat", () => ({
   }),
 }));
 import { useAgentThreadChat } from "./useAgentThreadChat";
+import { CurrentUserProvider } from "./useCurrentUser";
+import type { MossworkUser } from "../api/modules/auth";
 
 beforeEach(() => vi.clearAllMocks());
 
@@ -46,4 +48,25 @@ it("hides old messages immediately on every test reset and after closing", async
   }
   rerender({ agentId: null, reset: 3 });
   expect(result.current.messages).toEqual([]);
+});
+
+it("boots an event account without rebinding the agent session", async () => {
+  mocks.create.mockResolvedValueOnce({ thread_id: "event-thread" });
+  const user = {
+    id: 7,
+    username: "guest",
+    role: "external_event_user",
+    display_name: null,
+    locale: "zh",
+  } satisfies MossworkUser;
+  const { result } = renderHook(() => useAgentThreadChat("expert", 1), {
+    wrapper: ({ children }) => (
+      <CurrentUserProvider user={user} setUser={() => undefined}>
+        {children}
+      </CurrentUserProvider>
+    ),
+  });
+  await waitFor(() => expect(result.current.threadId).toBe("event-thread"));
+  expect(mocks.rebind).not.toHaveBeenCalled();
+  expect(mocks.create).toHaveBeenCalledWith("expert");
 });

@@ -36,6 +36,7 @@ import dingtalkIcon from "../../assets/channels/dingtalk.svg";
 import wecomIcon from "../../assets/channels/wecom.svg";
 import googleIcon from "../../assets/providers/google.svg";
 import CaptchaField, { type CaptchaFieldHandle } from "./CaptchaField";
+import PhoneLoginTab from "./PhoneLoginTab";
 import LanguageSwitcher from "../../components/LanguageSwitcher";
 import ForgotPasswordModal from "./ForgotPasswordModal";
 import { type PublicCaptchaConfig } from "./captchaAdapters";
@@ -547,16 +548,25 @@ export function StandaloneLoginPage() {
               {t("login.subtitle")}
             </p>
 
-            {loginForm}
+            <Tabs
+              className={styles.tabs}
+              centered
+              defaultActiveKey={searchParams.get("handoff_token") ? "phone" : "login"}
+              items={[
+                { key: "login", label: t("login.title"), children: loginForm },
+                { key: "phone", label: t("login.phoneTab"), children: <PhoneLoginTab /> },
+              ]}
+            />
           </>
         ) : (
           <Tabs
             className={styles.tabs}
             centered
             tabBarStyle={{ marginBottom: 24 }}
-            defaultActiveKey="login"
+            defaultActiveKey={searchParams.get("handoff_token") ? "phone" : "login"}
             items={[
               { key: "login", label: t("login.title"), children: loginForm },
+              { key: "phone", label: t("login.phoneTab"), children: <PhoneLoginTab /> },
               {
                 key: "downloads",
                 label: t("login.clientDownloads.title"),

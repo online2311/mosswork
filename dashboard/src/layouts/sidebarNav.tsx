@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Ticket } from "lucide-react";
 import {
   Monitor,
   Bot,
@@ -75,6 +76,7 @@ export const SIDEBAR_NAV_KEYS = [
   "models",
   "admin-storage",
   "admin-plugins",
+  "admin-promos",
   "admin-security",
   "admin-advanced",
 ] as const;
@@ -131,6 +133,7 @@ export const SIDEBAR_GROUPED_NAV_KEYS = [
   "models",
   "admin-storage",
   "admin-plugins",
+  "admin-promos",
   "admin-security",
   "admin-advanced",
   "agent-config",
@@ -343,6 +346,14 @@ export function buildNavSections(
       path: "/admin/plugins",
       icon: <Puzzle size={iconSize} strokeWidth={iconStroke} />,
       labelKey: "nav.adminPlugins",
+    });
+  }
+  if (user?.role === "admin") {
+    adminItems.push({
+      key: "admin-promos",
+      path: "/admin/promos",
+      icon: <Ticket size={iconSize} strokeWidth={iconStroke} />,
+      labelKey: "nav.adminPromos",
     });
   }
   if (navAllowed(user, "admin-security")) {

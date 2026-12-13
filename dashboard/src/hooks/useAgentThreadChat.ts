@@ -4,6 +4,8 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { mossworkThreadsApi } from "../api/modules/mossworkThreads";
+import { useCurrentUser } from "./useCurrentUser";
+import { isExternalEventUser } from "../utils/permissions";
 import { useChat } from "../pages/Chat/hooks/useChat";
 import {
   pickPreferredSession,
@@ -29,6 +31,7 @@ export function useAgentThreadChat(
 
   const { messages, isStreaming, sendMessage, cancelStream, loadHistory } =
     useChat(threadId, agentId);
+  const eventAccount = isExternalEventUser(useCurrentUser());
 
   useEffect(() => {
     if (!agentId) {
@@ -50,7 +53,9 @@ export function useAgentThreadChat(
           const created = await mossworkThreadsApi.create(agentId);
           tid = created.thread_id;
         }
-        await mossworkThreadsApi.rebind(agentId, tid);
+        if (!eventAccount) {
+          await mossworkThreadsApi.rebind(agentId, tid);
+        }
         if (!cancelled) {
           setBinding({ agentId, freshKey, threadId: tid });
         }
@@ -71,7 +76,7 @@ export function useAgentThreadChat(
     return () => {
       cancelled = true;
     };
-  }, [agentId, freshKey]);
+  }, [agentId, eventAccount, freshKey]);
 
   useEffect(() => {
     if (threadId && agentId) {
