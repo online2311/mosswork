@@ -127,6 +127,8 @@ export interface Snapshot {
   until_seq: Sequence;
   cursor: string;
   chunk_count: number;
+  /** False when the communication service is not configured. */
+  enabled?: boolean;
 }
 export interface SnapshotChunk {
   snapshot_id: string;

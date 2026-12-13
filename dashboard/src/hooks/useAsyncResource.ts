@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { TFunction } from "i18next";
-import { apiErrorMessage } from "../utils/apiError";
+import { apiErrorMessage, parseApiError } from "../utils/apiError";
 
 import { message } from "@/utils/antdMessage";
 
@@ -38,6 +38,8 @@ export function useAsyncResource<T>(
     try {
       setData(await fetcher());
     } catch (error) {
+      if (parseApiError(error)?.details?.reason === "server_tool_denied")
+        return;
       if (options?.logLabel) {
         console.error(`[${options.logLabel}]`, error);
       } else {

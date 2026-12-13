@@ -262,6 +262,12 @@ async def patch_user_role(
     current = _repo(server).get(user_role_id)
     if current is None:
         raise MossworkError(ErrorCode.NOT_FOUND, "role not found")
+    if current.is_immutable:
+        if body.model_fields_set:
+            raise MossworkError(
+                ErrorCode.ROLE_IMMUTABLE, "built-in role cannot be modified", status=403
+            )
+        return _public(server, current)
     name = _clean_name(body.user_role_name) if body.user_role_name is not None else None
     description: str | None | object = ...
     if "description" in body.model_fields_set:
@@ -272,26 +278,6 @@ async def patch_user_role(
 
         avatar_icon = clean_avatar_icon(body.avatar_icon)
         delete_profile_avatar(server.services.paths.role_avatars_dir, user_role_id)
-    if current.is_immutable:
-        if name is None and description is ... and avatar_icon is ...:
-            return _public(server, current)
-        try:
-            updated = _repo(server).update(
-                user_role_id,
-                user_role_name=name,
-                description=description,
-                avatar_icon=avatar_icon,
-            )
-        except ValueError as exc:
-            _name_taken(exc)
-            raise
-        assert updated is not None
-        server.services.audit_repo.write(
-            actor=actor.username,
-            action="user_role.update",
-            target=updated.user_role_name,
-        )
-        return _public(server, updated)
 
     permissions: list[str] | None = None
     if body.permissions is not None:
@@ -359,6 +345,10 @@ async def upload_role_avatar(
     row = _repo(server).get(user_role_id)
     if row is None:
         raise MossworkError(ErrorCode.NOT_FOUND, "role not found")
+    if row.is_immutable:
+        raise MossworkError(
+            ErrorCode.ROLE_IMMUTABLE, "built-in role cannot be modified", status=403
+        )
     from octop.infra.users.profile_avatar import write_profile_avatar
 
     write_profile_avatar(
@@ -388,8 +378,13 @@ async def delete_role_avatar(
     _: Any = Depends(require_permission("users")),
     server: Any = Depends(get_server),
 ) -> None:
-    if _repo(server).get(user_role_id) is None:
+    row = _repo(server).get(user_role_id)
+    if row is None:
         raise MossworkError(ErrorCode.NOT_FOUND, "role not found")
+    if row.is_immutable:
+        raise MossworkError(
+            ErrorCode.ROLE_IMMUTABLE, "built-in role cannot be modified", status=403
+        )
     from octop.infra.users.profile_avatar import delete_profile_avatar
 
     delete_profile_avatar(server.services.paths.role_avatars_dir, user_role_id)

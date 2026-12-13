@@ -95,6 +95,13 @@ export const SECURITY_TAB_PERMISSIONS = {
   audit: "admin_console",
 } as const;
 
+/** Campaign accounts only use chat, threads, and the credit wallet. */
+export function isExternalEventUser(
+  user: { role?: string | null } | null | undefined,
+): boolean {
+  return user?.role === "external_event_user";
+}
+
 /** True when the user may access the module ``key`` (admin bypasses). */
 export function userCan(
   user: PermissionHolder | null | undefined,

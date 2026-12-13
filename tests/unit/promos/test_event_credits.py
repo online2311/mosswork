@@ -177,6 +177,30 @@ def test_calculate_rounds_up_and_fefo_negative_adjust(tmp_path: Path) -> None:
             now=1_700_000_000,
         )
     assert raised.value.code is ErrorCode.CREDIT_ADJUST_INSUFFICIENT
+    with pytest.raises(MossworkError) as zero:
+        manual_adjust(
+            pool,
+            user_id=user_id,
+            delta_micro=0,
+            valid_days=30,
+            reason="zero",
+            actor="admin",
+            now=1_700_000_000,
+        )
+    assert zero.value.code is ErrorCode.CREDIT_ADJUST_ZERO
+    assert zero.value.status == 400
+    with pytest.raises(MossworkError) as days:
+        manual_adjust(
+            pool,
+            user_id=user_id,
+            delta_micro=1_000,
+            valid_days=0,
+            reason="no days",
+            actor="admin",
+            now=1_700_000_000,
+        )
+    assert days.value.code is ErrorCode.CREDIT_ADJUST_VALID_DAYS
+    assert days.value.status == 400
 
 
 def test_owner_mismatch_claim_limit_recovery_and_handoff(tmp_path: Path) -> None:
@@ -686,8 +710,9 @@ def test_support_lookup_masks_the_phone(tmp_path: Path) -> None:
         qr_token=str(row["qr_token"]), phone="13812341234", display_name="李四", now=1_700_000_000
     )
     by_code = service.lookup_voucher(str(row["voucher_code"]))
+    by_lower = service.lookup_voucher(str(row["voucher_code"]).lower())
     by_token = service.lookup_voucher(str(row["qr_token"]))
-    assert by_code == by_token
+    assert by_code == by_token == by_lower
     assert by_code["voucher_code"] == claimed["voucher_code"]
     assert by_code["campaign_slug"] == "lookup"
     assert by_code["status"] == "claimed"
@@ -719,6 +744,8 @@ def test_claimed_vouchers_expire_with_the_campaign_and_paused_redeem_is_rejected
         qr_token=str(rows[1]["qr_token"]), phone="13800138002", display_name="乙", now=1_700_000_000
     )
     service.update_campaign(int(detail["id"]), {"status": "paused"}, actor_id=admin)
+    paused_view = service.public_view(str(rows[0]["qr_token"]), now=1_700_000_050)
+    assert paused_view["campaign"]["status"] == "paused"
     with pytest.raises(MossworkError) as paused:
         service.redeem(
             user_id=int(first["user_id"]),
@@ -744,6 +771,11 @@ def test_claimed_vouchers_expire_with_the_campaign_and_paused_redeem_is_rejected
             now=1_700_000_060,
         )
     assert expired.value.code is ErrorCode.VOUCHER_EXPIRED
+    with pytest.raises(MossworkError) as ended_batch:
+        service.issue_batch(
+            int(detail["id"]), count=1, batch_no="late", code_prefix="EVT", actor_id=admin
+        )
+    assert ended_batch.value.code is ErrorCode.CAMPAIGN_INACTIVE
 
 
 def test_direct_code_redeem_can_be_switched_off(

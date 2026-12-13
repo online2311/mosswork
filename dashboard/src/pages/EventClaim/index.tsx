@@ -2,7 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { Alert, Button, Input, Spin, Tag } from "antd";
-import { Ban, CalendarX, Check, Copy, Link2Off, UserX } from "lucide-react";
+import {
+  Ban,
+  CalendarX,
+  Check,
+  Copy,
+  Link2Off,
+  Pause,
+  UserX,
+} from "lucide-react";
 import BrandLockup from "../../components/BrandLockup";
 import { request } from "../../api/request";
 import { message } from "../../utils/antdMessage";
@@ -43,7 +51,7 @@ type TurnstileApi = {
   reset: (id?: string) => void;
 };
 
-type ExceptionKind = "revoked" | "ended" | "claimed" | "invalid";
+type ExceptionKind = "revoked" | "paused" | "ended" | "claimed" | "invalid";
 
 function turnstileApi(): TurnstileApi | undefined {
   return (window as unknown as { turnstile?: TurnstileApi }).turnstile;
@@ -193,10 +201,11 @@ export default function EventClaimPage() {
 
   let exception: ExceptionKind | null = null;
   if (!result && !showForm) {
-    if (status === "revoked") exception = "revoked";
+    if (!view && (error || missing)) exception = "invalid";
+    else if (status === "revoked") exception = "revoked";
+    else if (view?.campaign.status === "paused") exception = "paused";
     else if (blocked) exception = "ended";
     else if (takenByOther) exception = "claimed";
-    else if (!view && (error || missing)) exception = "invalid";
   }
 
   const exceptionCopy: Record<
@@ -207,6 +216,11 @@ export default function EventClaimPage() {
       title: t("eventClaim.revokedTitle"),
       body: t("eventClaim.revokedBody"),
       icon: Ban,
+    },
+    paused: {
+      title: t("eventClaim.pausedTitle"),
+      body: t("eventClaim.pausedBody"),
+      icon: Pause,
     },
     ended: {
       title: t("eventClaim.endedTitle"),
@@ -234,7 +248,7 @@ export default function EventClaimPage() {
     <main className={styles.page}>
       <section className={styles.card}>
         <BrandLockup className={styles.brand} />
-        {!view && !error ? <Spin /> : null}
+        {!view && !error && !missing ? <Spin /> : null}
         <h1 className={styles.title}>
           {view?.campaign.name ?? t("eventClaim.fallbackTitle")}
         </h1>

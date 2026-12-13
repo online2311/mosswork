@@ -12,11 +12,15 @@ export function cachedActiveVoice(): ActiveVoice | null {
 export async function fetchActiveVoice(force = false): Promise<ActiveVoice> {
   if (!force && cachedActive) return cachedActive;
   if (!force && inflight) return inflight;
-  inflight = voiceApi.getActive().then((active) => {
-    cachedActive = active;
-    inflight = null;
-    return active;
-  });
+  inflight = voiceApi
+    .getActive()
+    .then((active) => {
+      cachedActive = active;
+      return active;
+    })
+    .finally(() => {
+      inflight = null;
+    });
   return inflight;
 }
 
@@ -26,7 +30,7 @@ export function invalidateVoiceConfigCache() {
 
 /** Pre-fetch the active voice config so `cachedActiveVoice()` returns it. */
 export function prefetchVoiceConfig(): void {
-  void fetchActiveVoice();
+  void fetchActiveVoice().catch(() => undefined);
 }
 
 export function useVoiceConfig() {

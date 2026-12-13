@@ -572,7 +572,9 @@ def manual_adjust(
 ) -> dict[str, int]:
     ts = now if now is not None else now_ts()
     if delta_micro == 0:
-        raise MossworkError(ErrorCode.FORBIDDEN, "adjustment must not be zero", status=400)
+        raise MossworkError(
+            ErrorCode.CREDIT_ADJUST_ZERO, "adjustment amount must not be zero", status=400
+        )
     with db.transaction() as conn:
         user = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
         if user is None:
@@ -580,7 +582,11 @@ def manual_adjust(
         expire_due_grants(conn, user_id, ts)
         if delta_micro > 0:
             if valid_days <= 0:
-                raise MossworkError(ErrorCode.FORBIDDEN, "valid_days must be positive", status=400)
+                raise MossworkError(
+                    ErrorCode.CREDIT_ADJUST_VALID_DAYS,
+                    "valid days must be a positive integer",
+                    status=400,
+                )
             grant_credit(
                 conn,
                 user_id=user_id,

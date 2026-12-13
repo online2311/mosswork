@@ -299,7 +299,7 @@ class PromoService:
                 LEFT JOIN users u ON u.id = v.claimed_by_user_id
                 WHERE v.voucher_code = ? OR v.qr_token = ?
                 """,
-                (raw, raw),
+                (raw.upper(), raw),
             ).fetchone()
         if row is None:
             raise MossworkError(ErrorCode.VOUCHER_NOT_FOUND, "voucher not found")

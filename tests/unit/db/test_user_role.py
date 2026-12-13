@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from octop.api.routers.user_roles import public_role
 from octop.infra.db.migrate import run_migrations
 from octop.infra.db.pool import SqlitePool
@@ -108,4 +110,43 @@ def test_cli_and_seed_follow_preset_user_role(tmp_path: Path) -> None:
     assignment = seeded_user_role_assignment(db)
     assert assignment is not None
     assert assignment[0] == "user"
+    db.close()
+
+
+async def test_immutable_builtin_role_patch_does_not_touch_the_row(tmp_path: Path) -> None:
+    from octop.api.routers.user_roles import UserRolePatchBody, patch_user_role
+    from octop.infra.errors import ErrorCode, MossworkError
+    from octop.infra.users.identity import User
+
+    db = SqlitePool(tmp_path / "mosswork.db")
+    run_migrations(db)
+    roles = UserRoleRepo(db)
+
+    class _Services:
+        def __init__(self, pool: SqlitePool) -> None:
+            self.db = pool
+
+    class _Server:
+        def __init__(self, pool: SqlitePool) -> None:
+            self.services = _Services(pool)
+
+    server = _Server(db)
+    actor = User(1, "admin", "admin", None)
+    for role_id in ("external_event_user", "admin"):
+        before = roles.get(role_id)
+        assert before is not None
+        with pytest.raises(MossworkError) as raised:
+            await patch_user_role(
+                role_id,
+                UserRolePatchBody(user_role_name="改名", description="不应写回"),
+                actor,
+                server,
+            )
+        assert raised.value.code is ErrorCode.ROLE_IMMUTABLE
+        assert raised.value.status == 403
+        after = roles.get(role_id)
+        assert after is not None
+        assert after.user_role_name == before.user_role_name
+        assert after.description == before.description
+        assert after.updated_at == before.updated_at
     db.close()

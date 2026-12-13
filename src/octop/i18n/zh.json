@@ -591,7 +591,10 @@
     "SMS_RATE_LIMITED": "请求过于频繁，请稍后再试。",
     "HANDOFF_INVALID": "登录链接已失效或已被使用。",
     "CREDIT_ADJUST_INSUFFICIENT": "可用余额不足以扣回这笔调账。",
-    "DIRECT_CODE_REDEEM_DISABLED": "当前不允许用手输券码直接核销未领取的卡，请先在活动页领取。"
+    "DIRECT_CODE_REDEEM_DISABLED": "当前不允许用手输券码直接核销未领取的卡，请先在活动页领取。",
+    "CREDIT_ADJUST_ZERO": "调账金额不能为 0。",
+    "CREDIT_ADJUST_VALID_DAYS": "有效天数必须为正整数。",
+    "ROLE_IMMUTABLE": "内置角色不可修改。"
   },
   "desktop": {
     "install_log_deps": "正在安装 Python 依赖…",

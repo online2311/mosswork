@@ -7,11 +7,12 @@ import {
 /** Installed workspace subagents for the running chat agent (empty if not ready). */
 export function useChatSubagents(
   agentId: string | null,
+  enabled = true,
 ): AgentSubagentSummary[] {
   const [subagents, setSubagents] = useState<AgentSubagentSummary[]>([]);
 
   useEffect(() => {
-    if (!agentId) {
+    if (!agentId || !enabled) {
       setSubagents([]);
       return;
     }
@@ -26,7 +27,7 @@ export function useChatSubagents(
     return () => {
       cancelled = true;
     };
-  }, [agentId]);
+  }, [agentId, enabled]);
 
   return subagents;
 }

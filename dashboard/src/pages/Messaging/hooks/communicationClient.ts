@@ -186,6 +186,7 @@ export class CommunicationClient {
             if (!this.cursor || this.state.phase !== "ready")
               await this.bootstrap();
             else await this.pull();
+            if (!this.valid()) return;
             await this.refreshPresence();
           }
         } catch (error) {
@@ -201,6 +202,15 @@ export class CommunicationClient {
   private async snapshot() {
     const signal = this.controller.signal;
     const snap = await communicationApi.snapshot(signal);
+    if (snap.enabled === false) {
+      this.update({ phase: "idle", error: null, realtime: "offline" });
+      if (this.poll) {
+        clearInterval(this.poll);
+        this.poll = undefined;
+      }
+      this.controller.abort();
+      return;
+    }
     const events: SyncEvent[] = [];
     // Each immutable snapshot chunk is independent; bound concurrency while
     // retaining chunk order for deterministic state materialization.
@@ -242,6 +252,7 @@ export class CommunicationClient {
   }
   private async bootstrap() {
     if (this.hasMessaging) await this.snapshot();
+    if (!this.valid()) return;
     await this.refreshMetadata();
     if (!this.valid()) return;
     this.update({ phase: "ready", error: null });

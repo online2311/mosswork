@@ -591,7 +591,10 @@
     "SMS_RATE_LIMITED": "Too many requests. Try again later.",
     "HANDOFF_INVALID": "This sign-in link has expired or was already used.",
     "CREDIT_ADJUST_INSUFFICIENT": "The account balance is too low to deduct the requested amount.",
-    "DIRECT_CODE_REDEEM_DISABLED": "Direct redemption of an unclaimed code is disabled. Claim the card first."
+    "DIRECT_CODE_REDEEM_DISABLED": "Direct redemption of an unclaimed code is disabled. Claim the card first.",
+    "CREDIT_ADJUST_ZERO": "Adjustment amount cannot be 0.",
+    "CREDIT_ADJUST_VALID_DAYS": "Valid days must be a positive integer.",
+    "ROLE_IMMUTABLE": "Built-in roles cannot be modified."
   },
   "desktop": {
     "install_log_deps": "Installing Python dependencies…",

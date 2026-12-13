@@ -200,13 +200,8 @@ export default function RolesPanel() {
     const editing = editor !== "new" ? editor : null;
     setSubmitting(true);
     try {
-      if (editing?.immutable) {
-        await userRolesApi.update(editing.user_role_id, {
-          user_role_name: values.name.trim(),
-          description: values.description?.trim() || null,
-        });
-        message.success(t("adminUsers.roleUpdateSuccess"));
-      } else if (editing) {
+      if (editing?.immutable) return;
+      if (editing) {
         await userRolesApi.update(editing.user_role_id, {
           user_role_name: values.name.trim(),
           description: values.description?.trim() || null,
@@ -369,13 +364,22 @@ export default function RolesPanel() {
                         : t("adminUsers.rolePolicyUnlimited")}
                     </span>
                     <span className={styles.userCardFooterSpacer} />
-                    <Button
-                      type="text"
-                      size="small"
-                      icon={<Pencil size={14} />}
-                      onClick={() => openEdit(row)}
-                      aria-label={t("common.edit")}
-                    />
+                    <Tooltip
+                      title={
+                        row.immutable
+                          ? t("adminUsers.roleEditBuiltin")
+                          : t("common.edit")
+                      }
+                    >
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<Pencil size={14} />}
+                        disabled={row.immutable}
+                        onClick={() => openEdit(row)}
+                        aria-label={t("common.edit")}
+                      />
+                    </Tooltip>
                     <Popconfirm
                       title={t("adminUsers.roleDeleteConfirm", {
                         name: userRoleLabel(row, t),
@@ -474,10 +478,17 @@ export default function RolesPanel() {
               width: 100,
               render: (_, row) => (
                 <Space size={4}>
-                  <Tooltip title={t("common.edit")}>
+                  <Tooltip
+                    title={
+                      row.immutable
+                        ? t("adminUsers.roleEditBuiltin")
+                        : t("common.edit")
+                    }
+                  >
                     <button
                       type="button"
                       className={styles.userCardIconBtn}
+                      disabled={row.immutable}
                       onClick={() => openEdit(row)}
                       aria-label={t("common.edit")}
                     >
@@ -686,7 +697,11 @@ export default function RolesPanel() {
           </Form.Item>
           {locked ? (
             <div className={styles.permAdminHint}>
-              <span>{t("adminUsers.roleAdminLocked")}</span>
+              <span>
+                {editing?.system_role === "admin"
+                  ? t("adminUsers.roleAdminLocked")
+                  : t("adminUsers.roleBuiltinLocked")}
+              </span>
             </div>
           ) : (
             <>
