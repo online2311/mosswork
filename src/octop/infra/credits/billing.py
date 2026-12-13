@@ -532,6 +532,7 @@ def fefo_debit(
     hold_id: int | None = None,
     bucket: str | None = None,
     cost_micro_cny: int | None = None,
+    recharge_order_id: int | None = None,
 ) -> int:
     """Debit ``amount`` micro-CNY. Non-paid buckets go first, then FEFO. Returns the amount taken."""
     if amount <= 0:
@@ -559,6 +560,9 @@ def fefo_debit(
     if bucket is not None:
         bucket_sql = " AND bucket = ?"
         params.append(bucket)
+    if recharge_order_id is not None:
+        bucket_sql += " AND recharge_order_id = ?"
+        params.append(recharge_order_id)
     rows = conn.execute(
         f"""
         SELECT id, campaign_id, remaining_micro_cny, bucket

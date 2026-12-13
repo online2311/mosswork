@@ -665,7 +665,18 @@ class CompanyRuntimeService:
                     else "max_tokens": output
                 }
             )
-        held_stream = await offload(begin_billed_stream, self.services.db, self.owner, ref)
+        prompt_tokens = max(1, len(json.dumps(body.get("messages") or [])) // 4)
+        max_output_tokens = int(
+            settings.get("max_tokens") or settings.get("max_completion_tokens") or 1024
+        )
+        held_stream = await offload(
+            begin_billed_stream,
+            self.services.db,
+            self.owner,
+            ref,
+            prompt_tokens=prompt_tokens,
+            max_output_tokens=max_output_tokens,
+        )
         try:
             next_check = 0.0
             async for chunk in bounded_stream(

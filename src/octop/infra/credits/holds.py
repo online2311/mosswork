@@ -377,7 +377,7 @@ def settle_hold(
             return int(hold["settled_micro_cny"] or 0)
         user_id = int(hold["user_id"])
         lock_account(conn, user_id, ts, db.dialect)
-        if str(hold["kind"]) == "legacy_usage" and hold["actual_usage_json"] and not payload:
+        if not payload and hold["actual_usage_json"]:
             payload = json.loads(str(hold["actual_usage_json"]))
         pricing, cost = _hold_cost(conn, hold, payload, ts)
         updated = conn.execute(
@@ -465,37 +465,61 @@ def settle_turn(
     usage: dict[str, Any],
     turn_key: str | None,
 ) -> int:
-    """Backfill holds for a turn, or fall through to usage-log settlement."""
+    """Backfill holds for a turn, or fall through to usage-log settlement.
+
+    A keyless caller must not charge again when this turn already has a model hold.
+    """
+    ts = now_ts()
     with db.transaction() as conn:
-        holds = []
         if turn_key:
             holds = conn.execute(
                 "SELECT id, status FROM credit_holds WHERE turn_key = ?",
                 (turn_key,),
             ).fetchall()
-        settled = [row for row in holds if str(row["status"]) in {"settled", "settlement_failed"}]
-        if turn_key and settled:
-            conn.execute(
-                "UPDATE credit_holds SET usage_log_id = ? WHERE turn_key = ? AND usage_log_id IS NULL",
-                (usage_log_id, turn_key),
-            )
-            failed = any(str(row["status"]) == "settlement_failed" for row in holds)
-            status = "partial_failed" if failed else "settled"
-            conn.execute(
-                "UPDATE usage_log SET billing_status = ? WHERE id = ?",
-                (status, usage_log_id),
-            )
-            return 0
-    return settle_usage(
-        db,
-        usage_log_id=usage_log_id,
-        user_id=user_id,
-        model_ref=model_ref,
-        uncached_input_tokens=int(usage.get("uncached_input_tokens") or 0),
-        cache_read_tokens=int(usage.get("cache_read_tokens") or 0),
-        cache_write_tokens=int(usage.get("cache_write_tokens") or 0),
-        output_tokens=int(usage.get("output_tokens") or 0),
-    )
+        else:
+            holds = conn.execute(
+                """
+                SELECT id, status FROM credit_holds
+                WHERE user_id = ? AND model_ref = ? AND usage_log_id IS NULL
+                  AND kind = 'model'
+                  AND status IN ('held', 'settled', 'settlement_failed')
+                  AND created_at >= ?
+                """,
+                (user_id, model_ref, ts - 180),
+            ).fetchall()
+        linked = list(holds)
+    if not linked:
+        return settle_usage(
+            db,
+            usage_log_id=usage_log_id,
+            user_id=user_id,
+            model_ref=model_ref,
+            uncached_input_tokens=int(usage.get("uncached_input_tokens") or 0),
+            cache_read_tokens=int(usage.get("cache_read_tokens") or 0),
+            cache_write_tokens=int(usage.get("cache_write_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or 0),
+        )
+    open_ids = [
+        int(row["id"]) for row in linked if str(row["status"]) in {"held", "settlement_failed"}
+    ]
+    for hold_id in open_ids:
+        try:
+            settle_hold(db, hold_id, usage, usage_log_id=usage_log_id)
+        except MossworkError as exc:
+            mark_settlement_failed(db, hold_id, usage=usage, error=str(exc))
+    ids = [int(row["id"]) for row in linked]
+    placeholders = ", ".join("?" for _ in ids)
+    with db.transaction() as conn:
+        conn.execute(
+            f"UPDATE credit_holds SET usage_log_id = ? WHERE id IN ({placeholders}) AND usage_log_id IS NULL",
+            (usage_log_id, *ids),
+        )
+        failed = any(str(row["status"]) == "settlement_failed" for row in linked)
+        conn.execute(
+            "UPDATE usage_log SET billing_status = ? WHERE id = ?",
+            ("partial_failed" if failed else "settled", usage_log_id),
+        )
+    return 0
 
 
 def begin_plugin_hold(

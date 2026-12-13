@@ -668,6 +668,7 @@ class PromoService:
         taken = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
         if taken is not None:
             username = f"u_{phone}_{_token(4, _CODE_ALPHABET).lower()}"
+        conn.execute("SAVEPOINT claim_phone_user")
         try:
             user_id = self._users.create_in_transaction(
                 conn,
@@ -680,12 +681,15 @@ class PromoService:
                 permissions=[],
             )
         except Exception as exc:
+            conn.execute("ROLLBACK TO SAVEPOINT claim_phone_user")
+            conn.execute("RELEASE SAVEPOINT claim_phone_user")
             message = str(exc).lower()
             if "idx_users_phone_unique" in message or "users.phone" in message:
                 existing = conn.execute("SELECT id FROM users WHERE phone = ?", (phone,)).fetchone()
                 if existing is not None:
                     return int(existing["id"]), False
             raise
+        conn.execute("RELEASE SAVEPOINT claim_phone_user")
         return user_id, True
 
     def _assert_claim_limit(

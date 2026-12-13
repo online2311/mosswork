@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from octop.api.deps import current_user, get_server, require_admin
@@ -24,6 +27,8 @@ from octop.infra.credits.billing import (
 from octop.infra.db.repos._base import now_ts
 from octop.infra.errors import ErrorCode, MossworkError
 from octop.infra.identity.phone_auth import normalize_phone
+from octop.infra.payments import mock_enabled, mock_secret
+from octop.infra.payments.webhook import apply_webhook
 from octop.infra.promos.service import PromoService
 from octop.infra.users.identity import User
 from octop.infra.users.model_access import ModelAccess
@@ -52,7 +57,16 @@ class PricingBody(BaseModel):
     output_cny_per_1m: str = "0"
     cache_read_cny_per_1m: str | None = None
     cache_write_cny_per_1m: str | None = None
+    cost_input_cny_per_1m: str | None = None
+    cost_output_cny_per_1m: str | None = None
+    cost_cache_read_cny_per_1m: str | None = None
+    cost_cache_write_cny_per_1m: str | None = None
+    unit_price_cny: str | None = None
+    hold_cap_cny: str | None = None
     effective_from: int | None = None
+    effective_to: int | None = None
+    currency_note: str | None = None
+    override_reason: str | None = None
     enabled: bool = True
 
     @field_validator(
@@ -60,6 +74,12 @@ class PricingBody(BaseModel):
         "output_cny_per_1m",
         "cache_read_cny_per_1m",
         "cache_write_cny_per_1m",
+        "cost_input_cny_per_1m",
+        "cost_output_cny_per_1m",
+        "cost_cache_read_cny_per_1m",
+        "cost_cache_write_cny_per_1m",
+        "unit_price_cny",
+        "hold_cap_cny",
     )
     @classmethod
     def _prices_are_non_negative(cls, value: str | None) -> str | None:
@@ -196,6 +216,10 @@ async def put_pricing(
         cache_write_micro = prior.cache_write_micro_cny_per_1m if prior else 0
     else:
         cache_write_micro = cny_to_micro(body.cache_write_cny_per_1m)
+
+    def _optional_micro(raw: str | None) -> int | None:
+        return None if raw is None else cny_to_micro(raw)
+
     upsert_pricing(
         server.services.db,
         model_ref=body.model_ref,
@@ -206,6 +230,15 @@ async def put_pricing(
         effective_from=body.effective_from if body.effective_from is not None else now_ts(),
         enabled=body.enabled,
         actor_id=user.id,
+        effective_to=body.effective_to,
+        cost_input_micro=_optional_micro(body.cost_input_cny_per_1m),
+        cost_output_micro=_optional_micro(body.cost_output_cny_per_1m),
+        cost_cache_read_micro=_optional_micro(body.cost_cache_read_cny_per_1m),
+        cost_cache_write_micro=_optional_micro(body.cost_cache_write_cny_per_1m),
+        unit_price_micro=_optional_micro(body.unit_price_cny),
+        hold_cap_micro=_optional_micro(body.hold_cap_cny),
+        currency_note=body.currency_note,
+        override_reason=body.override_reason,
     )
     return {"items": list_pricing(server.services.db)}
 
@@ -348,23 +381,60 @@ async def my_recharge_order(
     return RechargeService(server.services.db).get_user_order(user.id, order_no, query=True)
 
 
-@router.post("/cards/redeem", summary="Redeem a prepaid card")
-async def redeem_card(
-    body: CardRedeemBody,
+@router.post("/recharge-orders/{order_no}/mock-pay", summary="Confirm a mock-channel payment")
+async def mock_pay(
+    order_no: str,
     user: User = Depends(current_user),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    from octop.infra.auth.turnstile import ensure_turnstile
-    from octop.infra.credits.cards import CardService
+    from octop.infra.credits.recharge import RechargeService
 
-    await ensure_turnstile(body.captcha_token, "wallet")
-    secret = server.services.secret_repo.get("prepaid_card.pin_pepper")
-    pepper = secret or b"test-card-pepper"
-    return CardService(server.services.db, pepper=pepper).redeem(
+    if not mock_enabled():
+        raise MossworkError(ErrorCode.FORBIDDEN, "mock payments are disabled", status=403)
+    order = RechargeService(server.services.db).get_user_order(user.id, order_no)
+    secret = mock_secret(server.services.secret_repo)
+    body = json.dumps(
+        {
+            "event_id": f"mock-pay-{order_no}",
+            "order_no": order_no,
+            "amount_micro_cny": int(order["principal_micro_cny"]),
+            "currency": "CNY",
+            "paid": True,
+            "provider_txn_id": f"mock-{order_no}",
+        }
+    ).encode()
+    signature = hmac.new(secret, body, hashlib.sha256).hexdigest()
+    result = apply_webhook(
+        server.services.db,
+        "mock",
+        {"X-Mock-Signature": signature},
+        body,
+        secret=secret,
+    )
+    paid = RechargeService(server.services.db).get_user_order(user.id, order_no)
+    return {"webhook": result["result"], "status": paid["status"], "order_no": order_no}
+
+
+@router.post("/cards/redeem", summary="Redeem a prepaid card")
+async def redeem_card(
+    body: CardRedeemBody,
+    request: Request,
+    user: User = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.api.common.client_ip import resolve_client_ip
+    from octop.infra.auth.turnstile import ensure_turnstile
+    from octop.infra.credits.cards import CardService, load_card_pepper
+
+    client_ip = resolve_client_ip(request)
+    await ensure_turnstile(body.captcha_token, client_ip)
+    return CardService(
+        server.services.db, pepper=load_card_pepper(server.services.secret_repo)
+    ).redeem(
         user_id=user.id,
         card_no=body.card_no,
         pin=body.pin,
-        client_ip="wallet",
+        client_ip=client_ip,
     )
 
 

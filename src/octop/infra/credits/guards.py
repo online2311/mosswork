@@ -87,17 +87,13 @@ _PLUGIN_TOOLS = {
 _EVENT_ALLOWED_PREFIXES = (
     "/api/credits",
     "/api/public/events",
-    "/api/auth/",
+    "/api/auth/login",
+    "/api/auth/captcha",
+    "/api/auth/phone",
     "/api/i18n",
     "/api/health",
-    "/api/identity",
-    "/api/preferences",
-    "/api/uploads",
-    "/api/company-runtime",
-    "/api/executions",
     "/api/settings/timezone",
     "/api/users/me",
-    "/api/slash",
 )
 _DENIED_PREFIXES = (
     "/api/admin",

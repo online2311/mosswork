@@ -9,23 +9,33 @@ type Summary = {
   account_status?: string;
   reserved_micro_cny?: number;
   debt_micro_cny?: number;
-  buckets?: { bucket: string; remaining_cny: string; expires_label?: string | null }[];
+  buckets?: {
+    bucket: string;
+    remaining_cny: string;
+    expires_label?: string | null;
+  }[];
 };
 
-type LedgerItem = { id: number; kind: string; delta_cny: string; created_at: number };
+type LedgerItem = {
+  id: number;
+  kind: string;
+  delta_cny: string;
+  created_at: number;
+};
+type OrderItem = { order_no: string; status: string; principal_cny: string };
 
 export default function WalletPage() {
   const [summary, setSummary] = useState<Summary | null>(null);
   const [ledger, setLedger] = useState<LedgerItem[]>([]);
-  const [orders, setOrders] = useState<{ order_no: string; status: string; principal_cny: string }[]>([]);
+  const [orders, setOrders] = useState<OrderItem[]>([]);
+  const [statement, setStatement] = useState<LedgerItem[]>([]);
+  const [pendingOrder, setPendingOrder] = useState<string | null>(null);
 
   async function reload() {
     const [wallet, page, recharge] = await Promise.all([
       request<Summary>("/credits/summary"),
       request<{ items: LedgerItem[] }>("/credits/ledger?page=1&page_size=20"),
-      request<{ items: { order_no: string; status: string; principal_cny: string }[] }>(
-        "/credits/recharge-orders",
-      ),
+      request<{ items: OrderItem[] }>("/credits/recharge-orders"),
     ]);
     setSummary(wallet);
     setLedger(page.items);
@@ -40,10 +50,17 @@ export default function WalletPage() {
     <div style={{ padding: 24, maxWidth: 960 }}>
       <Typography.Title level={3}>钱包</Typography.Title>
       {summary?.account_status === "frozen" ? (
-        <Alert type="warning" showIcon message="钱包已冻结" style={{ marginBottom: 16 }} />
+        <Alert
+          type="warning"
+          showIcon
+          message="钱包已冻结"
+          style={{ marginBottom: 16 }}
+        />
       ) : null}
       <Card>
-        <Typography.Title level={2}>¥{summary?.available_cny ?? "--"}</Typography.Title>
+        <Typography.Title level={2}>
+          ¥{summary?.available_cny ?? "--"}
+        </Typography.Title>
         <div>
           {(summary?.buckets ?? []).map((bucket) => (
             <span key={bucket.bucket} style={{ marginRight: 16 }}>
@@ -58,12 +75,19 @@ export default function WalletPage() {
           layout="inline"
           onFinish={async (values: { amount_cny: string }) => {
             try {
-              await request("/credits/recharge-orders", {
-                method: "POST",
-                headers: { "Idempotency-Key": `wallet-${Date.now()}` },
-                body: JSON.stringify({ amount_cny: values.amount_cny, provider: "mock" }),
-              });
-              message.success("已创建充值单");
+              const created = await request<{ order_no: string }>(
+                "/credits/recharge-orders",
+                {
+                  method: "POST",
+                  headers: { "Idempotency-Key": `wallet-${Date.now()}` },
+                  body: JSON.stringify({
+                    amount_cny: values.amount_cny,
+                    provider: "mock",
+                  }),
+                },
+              );
+              setPendingOrder(created.order_no);
+              message.success("已创建充值单，请确认模拟支付");
               await reload();
             } catch (exc) {
               message.error(apiErrorMessage(exc, "充值失败"));
@@ -74,18 +98,43 @@ export default function WalletPage() {
             <Input placeholder="金额，例如 10.00" />
           </Form.Item>
           <Button htmlType="submit" type="primary">
-            充值
+            下单
           </Button>
         </Form>
+        {pendingOrder ? (
+          <Button
+            style={{ marginTop: 12 }}
+            onClick={() => {
+              void request(
+                `/credits/recharge-orders/${pendingOrder}/mock-pay`,
+                { method: "POST" },
+              )
+                .then(async () => {
+                  message.success("模拟支付已到账");
+                  setPendingOrder(null);
+                  await reload();
+                })
+                .catch((exc: unknown) =>
+                  message.error(apiErrorMessage(exc, "支付失败")),
+                );
+            }}
+          >
+            确认模拟支付 {pendingOrder}
+          </Button>
+        ) : null}
       </Card>
       <Card title="充值卡兑换" style={{ marginTop: 16 }}>
         <Form
           layout="inline"
-          onFinish={async (values: { card_no: string; pin: string }) => {
+          onFinish={async (values: {
+            card_no: string;
+            pin: string;
+            captcha_token: string;
+          }) => {
             try {
               await request("/credits/cards/redeem", {
                 method: "POST",
-                body: JSON.stringify({ ...values, captcha_token: "mock-ok" }),
+                body: JSON.stringify(values),
               });
               message.success("兑换成功");
               await reload();
@@ -100,7 +149,92 @@ export default function WalletPage() {
           <Form.Item name="pin" rules={[{ required: true }]}>
             <Input.Password placeholder="卡密" />
           </Form.Item>
+          <Form.Item name="captcha_token" rules={[{ required: true }]}>
+            <Input placeholder="验证码" />
+          </Form.Item>
           <Button htmlType="submit">兑换</Button>
+        </Form>
+      </Card>
+      <Card title="月账单" style={{ marginTop: 16 }}>
+        <Form
+          layout="inline"
+          onFinish={async (values: { month: string }) => {
+            try {
+              const payload = await request<{ items: LedgerItem[] }>(
+                `/credits/statements?month=${encodeURIComponent(values.month)}`,
+              );
+              setStatement(payload.items);
+            } catch (exc) {
+              message.error(apiErrorMessage(exc, "账单加载失败"));
+            }
+          }}
+        >
+          <Form.Item name="month" rules={[{ required: true }]}>
+            <Input placeholder="YYYY-MM" />
+          </Form.Item>
+          <Button htmlType="submit">查看</Button>
+        </Form>
+        <Table
+          style={{ marginTop: 16 }}
+          rowKey="id"
+          dataSource={statement}
+          pagination={false}
+          columns={[
+            { title: "类型", dataIndex: "kind" },
+            { title: "金额", dataIndex: "delta_cny" },
+          ]}
+        />
+      </Card>
+      <Card title="低余额提醒" style={{ marginTop: 16 }}>
+        <Form
+          layout="inline"
+          onFinish={async (values: { low_balance_cny: string }) => {
+            try {
+              await request("/credits/preferences", {
+                method: "PUT",
+                body: JSON.stringify(values),
+              });
+              message.success("已保存阈值");
+            } catch (exc) {
+              message.error(apiErrorMessage(exc, "保存失败"));
+            }
+          }}
+        >
+          <Form.Item name="low_balance_cny" rules={[{ required: true }]}>
+            <Input placeholder="阈值，例如 5.00" />
+          </Form.Item>
+          <Button htmlType="submit">保存</Button>
+        </Form>
+      </Card>
+      <Card title="发票申请" style={{ marginTop: 16 }}>
+        <Form
+          layout="inline"
+          onFinish={async (values: {
+            title: string;
+            amount_cny: string;
+            order_no?: string;
+          }) => {
+            try {
+              await request("/credits/invoices", {
+                method: "POST",
+                body: JSON.stringify(values),
+              });
+              message.success("已提交发票申请");
+            } catch (exc) {
+              message.error(apiErrorMessage(exc, "申请失败"));
+            }
+          }}
+        >
+          <Form.Item name="title" rules={[{ required: true }]}>
+            <Input placeholder="抬头" />
+          </Form.Item>
+          <Form.Item name="amount_cny" rules={[{ required: true }]}>
+            <Input placeholder="金额" />
+          </Form.Item>
+          <Form.Item name="order_no">
+            <Input placeholder="订单号（可选）" />
+          </Form.Item>
+          <Button htmlType="submit">申请</Button>
         </Form>
       </Card>
       <Card title="充值记录" style={{ marginTop: 16 }}>

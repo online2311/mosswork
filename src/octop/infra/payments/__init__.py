@@ -71,9 +71,15 @@ class MockPaymentProvider:
                 supplied = value
                 break
         expected = hmac.new(secret, body, hashlib.sha256).hexdigest()
+        if not secret:
+            raise MossworkError(
+                ErrorCode.PAYMENT_SIGNATURE_INVALID,
+                "mock webhook secret is not configured",
+                status=401,
+            )
         if not supplied or not hmac.compare_digest(supplied, expected):
             raise MossworkError(
-                ErrorCode.PAYMENT_SIGNATURE_INVALID, "mock signature invalid", status=400
+                ErrorCode.PAYMENT_SIGNATURE_INVALID, "mock signature invalid", status=401
             )
         try:
             payload = json.loads(body.decode("utf-8"))
@@ -102,11 +108,30 @@ class MockPaymentProvider:
         return f"mock-refund-{refund_no}"
 
 
-def mock_secret() -> bytes:
+def mock_enabled() -> bool:
+    return os.environ.get("MOSSWORK_PAYMENT_MOCK", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def mock_secret(secret_repo: Any | None = None) -> bytes:
+    """Non-empty signing secret. An empty key is never accepted."""
+    if secret_repo is not None:
+        stored = secret_repo.get("payment.mock.webhook_secret")
+        if stored:
+            return stored
     raw = os.environ.get("MOSSWORK_PAYMENT_MOCK_SECRET", "").strip()
     if raw:
         return raw.encode()
-    return b""
+    if not mock_enabled():
+        raise MossworkError(
+            ErrorCode.PAYMENT_SIGNATURE_INVALID,
+            "mock payments are disabled",
+            status=403,
+        )
+    raise MossworkError(
+        ErrorCode.PAYMENT_SIGNATURE_INVALID,
+        "mock webhook secret is empty",
+        status=401,
+    )
 
 
 def provider_for(code: str) -> PaymentProvider:

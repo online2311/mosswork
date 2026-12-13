@@ -67,4 +67,6 @@ UPDATE usage_log
 SET billing_status = 'failed'
 WHERE billing_status IS NULL;
 
+ALTER TABLE prepaid_card_batches ADD COLUMN IF NOT EXISTS exported_at BIGINT;
+
 UPDATE _schema_version SET version = 45;

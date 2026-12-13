@@ -187,6 +187,15 @@ class RechargeService:
             row = conn.execute(
                 "SELECT * FROM recharge_orders WHERE order_no = ?", (number,)
             ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO payment_transactions(
+                  order_id, provider, provider_txn_id, kind, amount_minor, currency,
+                  status, created_at, updated_at
+                ) VALUES (?, ?, ?, 'payment', ?, 'CNY', 'pending', ?, ?)
+                """,
+                (int(row["id"]), provider, f"mock-{number}", amount_micro, ts, ts),
+            )
         payload = _order_dict(row)
         payload["payment"] = {
             "provider": provider,
@@ -289,6 +298,7 @@ class RechargeService:
         now: int | None = None,
     ) -> dict[str, Any]:
         ts = now if now is not None else now_ts()
+        approval_id: int | None = None
         with self._db.transaction() as conn:
             order = conn.execute(
                 "SELECT * FROM recharge_orders WHERE id = ?", (order_id,)
@@ -314,91 +324,110 @@ class RechargeService:
                 and creator is not None
                 and int(creator) == actor_id
             ):
-                raise MossworkError(
-                    ErrorCode.APPROVAL_REQUIRED, "second approver required", status=202
+                approval = conn.execute(
+                    """
+                    INSERT INTO audit_log(ts, actor, action, target, payload)
+                    VALUES (?, ?, 'credits.approval.pending', ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        ts,
+                        str(actor_id),
+                        str(order_id),
+                        json.dumps({"kind": "recharge", "order_id": order_id}, ensure_ascii=False),
+                    ),
+                ).fetchone()
+                approval_id = int(approval["id"])
+            else:
+                conn.execute(
+                    """
+                    UPDATE recharge_orders
+                    SET status = 'paid', payment_ref = ?, paid_confirmed_by = ?, paid_at = ?, updated_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (ref, actor_id, ts, ts, order_id),
                 )
-            conn.execute(
-                """
-                UPDATE recharge_orders
-                SET status = 'paid', payment_ref = ?, paid_confirmed_by = ?, paid_at = ?, updated_at = ?
-                WHERE id = ? AND status = 'pending'
-                """,
-                (ref, actor_id, ts, ts, order_id),
-            )
-            should_credit = auto_credit_on_paid(conn)
-        if should_credit:
-            return self.credit(order_id, actor=str(actor_id), now=ts)
-        with self._db.connect() as conn:
-            row = conn.execute("SELECT * FROM recharge_orders WHERE id = ?", (order_id,)).fetchone()
-        return _order_dict(row)
-
-    def credit(self, order_id: int, *, actor: str, now: int | None = None) -> dict[str, Any]:
-        """The only function that posts a paid or bonus grant for a recharge order."""
-        ts = now if now is not None else now_ts()
-        with self._db.transaction() as conn:
-            order = conn.execute(
-                "SELECT * FROM recharge_orders WHERE id = ?", (order_id,)
-            ).fetchone()
-            if order is None:
-                raise MossworkError(ErrorCode.NOT_FOUND, "recharge order not found")
-            if str(order["status"]) == "credited":
-                return _order_dict(order)
-            if str(order["status"]) != "paid":
-                raise MossworkError(
-                    ErrorCode.RECHARGE_STATE_INVALID, "order is not paid", status=409
-                )
-            updated = conn.execute(
-                """
-                UPDATE recharge_orders
-                SET status = 'credited', credited_at = ?, updated_at = ?
-                WHERE id = ? AND status = 'paid'
-                """,
-                (ts, ts, order_id),
-            )
-            if updated.rowcount != 1:
+                if auto_credit_on_paid(conn):
+                    return self.credit(order_id, actor=str(actor_id), now=ts, conn=conn)
                 row = conn.execute(
                     "SELECT * FROM recharge_orders WHERE id = ?", (order_id,)
                 ).fetchone()
                 return _order_dict(row)
-            user_id = int(order["user_id"])
-            lock_account(conn, user_id, ts, self._db.dialect)
-            gift = int(order["paid_amount_micro_cny"]) == 0 and str(order["channel"]) == "card"
-            meta = {"channel": str(order["channel"]), "order_no": str(order["order_no"])}
-            if not gift:
-                grant_credit(
-                    conn,
-                    user_id=user_id,
-                    amount=int(order["principal_micro_cny"]),
-                    expires_at=PAID_EXPIRES_AT,
-                    source="prepaid_card" if str(order["channel"]) == "card" else "topup",
-                    kind="topup",
-                    now=ts,
-                    meta=meta,
-                    bucket="paid",
-                    refundable=1,
-                    recharge_order_id=order_id,
-                    cost_basis_ppm=int(order["cost_basis_ppm"]),
-                    dialect=self._db.dialect,
-                )
-            bonus = int(order["bonus_micro_cny"])
-            if bonus > 0 or gift:
-                amount = bonus if not gift else int(order["principal_micro_cny"])
-                days = int(order["bonus_valid_days"] or 365)
-                grant_credit(
-                    conn,
-                    user_id=user_id,
-                    amount=amount,
-                    expires_at=ts + days * 86400,
-                    source="card_bonus" if str(order["channel"]) == "card" else "topup_bonus",
-                    kind="bonus",
-                    now=ts,
-                    meta=meta,
-                    bucket="bonus",
-                    recharge_order_id=order_id,
-                    dialect=self._db.dialect,
-                )
-            _audit(conn, ts, actor, "credits.recharge.credit", str(order["order_no"]), meta)
+        raise MossworkError(
+            ErrorCode.APPROVAL_REQUIRED,
+            "second approver required",
+            status=202,
+            details={"approval_id": approval_id},
+        )
+
+    def credit(
+        self, order_id: int, *, actor: str, now: int | None = None, conn: Any | None = None
+    ) -> dict[str, Any]:
+        """The only function that posts a paid or bonus grant for a recharge order."""
+        ts = now if now is not None else now_ts()
+        if conn is not None:
+            return self._credit_locked(conn, order_id, actor, ts)
+        with self._db.transaction() as owned:
+            return self._credit_locked(owned, order_id, actor, ts)
+
+    def _credit_locked(self, conn: Any, order_id: int, actor: str, ts: int) -> dict[str, Any]:
+        order = conn.execute("SELECT * FROM recharge_orders WHERE id = ?", (order_id,)).fetchone()
+        if order is None:
+            raise MossworkError(ErrorCode.NOT_FOUND, "recharge order not found")
+        if str(order["status"]) == "credited":
+            return _order_dict(order)
+        if str(order["status"]) != "paid":
+            raise MossworkError(ErrorCode.RECHARGE_STATE_INVALID, "order is not paid", status=409)
+        updated = conn.execute(
+            """
+                UPDATE recharge_orders
+                SET status = 'credited', credited_at = ?, updated_at = ?
+                WHERE id = ? AND status = 'paid'
+                """,
+            (ts, ts, order_id),
+        )
+        if updated.rowcount != 1:
             row = conn.execute("SELECT * FROM recharge_orders WHERE id = ?", (order_id,)).fetchone()
+            return _order_dict(row)
+        user_id = int(order["user_id"])
+        lock_account(conn, user_id, ts, self._db.dialect)
+        gift = int(order["paid_amount_micro_cny"]) == 0 and str(order["channel"]) == "card"
+        meta = {"channel": str(order["channel"]), "order_no": str(order["order_no"])}
+        if not gift:
+            grant_credit(
+                conn,
+                user_id=user_id,
+                amount=int(order["principal_micro_cny"]),
+                expires_at=PAID_EXPIRES_AT,
+                source="prepaid_card" if str(order["channel"]) == "card" else "topup",
+                kind="topup",
+                now=ts,
+                meta=meta,
+                bucket="paid",
+                refundable=1,
+                recharge_order_id=order_id,
+                cost_basis_ppm=int(order["cost_basis_ppm"]),
+                dialect=self._db.dialect,
+            )
+        bonus = int(order["bonus_micro_cny"])
+        if bonus > 0 or gift:
+            amount = bonus if not gift else int(order["principal_micro_cny"])
+            days = int(order["bonus_valid_days"] or 365)
+            grant_credit(
+                conn,
+                user_id=user_id,
+                amount=amount,
+                expires_at=ts + days * 86400,
+                source="card_bonus" if str(order["channel"]) == "card" else "topup_bonus",
+                kind="bonus",
+                now=ts,
+                meta=meta,
+                bucket="bonus",
+                recharge_order_id=order_id,
+                dialect=self._db.dialect,
+            )
+        _audit(conn, ts, actor, "credits.recharge.credit", str(order["order_no"]), meta)
+        row = conn.execute("SELECT * FROM recharge_orders WHERE id = ?", (order_id,)).fetchone()
         return _order_dict(row)
 
     def void(self, order_id: int, *, actor_id: int, now: int | None = None) -> dict[str, Any]:
@@ -419,6 +448,37 @@ class RechargeService:
             _audit(conn, ts, str(actor_id), "credits.recharge.void", str(order_id), {})
             row = conn.execute("SELECT * FROM recharge_orders WHERE id = ?", (order_id,)).fetchone()
         return _order_dict(row)
+
+    def reverse(
+        self, order_id: int, *, actor_id: int, reason: str, now: int | None = None
+    ) -> dict[str, Any]:
+        """Book a no-payout reversal against the order's remaining paid principal."""
+        ts = now if now is not None else now_ts()
+        if len(reason.strip()) < 5:
+            raise MossworkError(ErrorCode.RECHARGE_STATE_INVALID, "reason is required", status=400)
+        with self._db.connect() as conn:
+            order = conn.execute(
+                "SELECT * FROM recharge_orders WHERE id = ?", (order_id,)
+            ).fetchone()
+            if order is None:
+                raise MossworkError(ErrorCode.NOT_FOUND, "recharge order not found")
+            amount = self.refundable(conn, order)
+        if amount <= 0:
+            raise MossworkError(
+                ErrorCode.REFUND_EXCEEDS_REFUNDABLE, "nothing to reverse", status=409
+            )
+        requested = self.request_refund(
+            order_id,
+            amount_micro=amount,
+            reason=reason,
+            actor_id=actor_id,
+            idempotency_key=f"reverse-{order_id}-{ts}",
+            payout_method="reversal",
+            identity_verified=True,
+            payee_name="reversal",
+            now=ts,
+        )
+        return self.approve_refund(int(requested["id"]), actor_id=actor_id, now=ts)
 
     def refundable(self, conn: Any, order: Any) -> int:
         grant = conn.execute(
@@ -520,7 +580,12 @@ class RechargeService:
                 "SELECT * FROM credit_refunds WHERE refund_no = ?",
                 (number,),
             ).fetchone()
-        return self.approve_refund(int(refund["id"]), actor_id=actor_id, now=ts)
+        return {
+            "id": int(refund["id"]),
+            "status": "requested",
+            "refund_no": str(refund["refund_no"]),
+            "refundable_micro_cny": allowed,
+        }
 
     def approve_refund(
         self, refund_id: int, *, actor_id: int, now: int | None = None
@@ -571,6 +636,7 @@ class RechargeService:
                     kind="refund",
                     now=ts,
                     bucket="paid",
+                    recharge_order_id=int(order["id"]),
                     dialect=self._db.dialect,
                     meta={"reason": "debt_before_refund", "order_id": int(order["id"])},
                 )
@@ -600,6 +666,7 @@ class RechargeService:
                     kind="refund",
                     now=ts,
                     bucket="paid",
+                    recharge_order_id=int(order["id"]),
                     dialect=self._db.dialect,
                     meta={"reason": "refund", "order_id": int(order["id"]), "refund_id": refund_id},
                 )
@@ -754,16 +821,29 @@ class RechargeService:
     def get_user_order(
         self, user_id: int, order_no_value: str, *, query: bool = False
     ) -> dict[str, Any]:
+        paid_txn = False
         with self._db.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM recharge_orders WHERE user_id = ? AND order_no = ?",
                 (user_id, order_no_value),
             ).fetchone()
-        if row is None:
-            raise MossworkError(ErrorCode.NOT_FOUND, "recharge order not found")
-        payload = _order_dict(row)
-        if query and str(row["status"]) == "pending":
-            payload["queried"] = True
+            if row is None:
+                raise MossworkError(ErrorCode.NOT_FOUND, "recharge order not found")
+            payload = _order_dict(row)
+            if query and str(row["status"]) == "pending":
+                txn = conn.execute(
+                    """
+                    SELECT status, provider_txn_id FROM payment_transactions
+                    WHERE order_id = ? AND kind = 'payment'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (int(row["id"]),),
+                ).fetchone()
+                payload["provider_status"] = "unpaid" if txn is None else str(txn["status"])
+                payload["queried"] = True
+                paid_txn = txn is not None and str(txn["status"]) == "paid"
+        if paid_txn:
+            return self.credit(int(row["id"]), actor="query")
         return payload
 
 
@@ -819,6 +899,7 @@ def _clawback_bonus(conn: Any, order: Any, refund_amount: int, now: int, dialect
         kind="adjust",
         now=now,
         bucket="bonus",
+        recharge_order_id=int(order["id"]),
         dialect=dialect,
         meta={"reason": "refund_bonus_clawback", "order_id": int(order["id"])},
     )

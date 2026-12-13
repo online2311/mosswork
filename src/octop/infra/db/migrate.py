@@ -2241,3 +2241,5 @@ def _run_migrations(db: DatabasePool) -> None:
     _ensure_source_definition_trigger(db)
     _ensure_resource_market_schema(db)
     _grant_default_nav_permissions(db)
+    if _table_exists(db, "prepaid_card_batches"):
+        _ensure_column(db, "prepaid_card_batches", "exported_at", "INTEGER")

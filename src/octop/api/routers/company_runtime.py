@@ -554,7 +554,8 @@ async def generate_video(
             await offload(release_hold, svc.services.db, hold_id)
         raise
     if hold_id is not None:
-        await offload(settle_hold, svc.services.db, hold_id, {"units": seconds})
+        actual = int(result.get("duration") or seconds) if isinstance(result, dict) else seconds
+        await offload(settle_hold, svc.services.db, hold_id, {"units": actual})
     return result
 
 

@@ -1793,17 +1793,21 @@ class GlobalProcessor:
         thread_id: str,
         usage: dict[str, Any] | None,
     ) -> None:
-        if self._usage_repo is None or not usage:
-            return
         turn_keys = getattr(self, "_turn_keys", {})
-        record_turn_usage(
-            self._usage_repo,
-            agent_id=agent_id,
-            user_id=user_id,
-            thread_id=thread_id,
-            usage=usage,
-            turn_key=turn_keys.get(thread_id) if isinstance(turn_keys, dict) else None,
-        )
+        try:
+            if self._usage_repo is None or not usage:
+                return
+            record_turn_usage(
+                self._usage_repo,
+                agent_id=agent_id,
+                user_id=user_id,
+                thread_id=thread_id,
+                usage=usage,
+                turn_key=turn_keys.get(thread_id) if isinstance(turn_keys, dict) else None,
+            )
+        finally:
+            if isinstance(turn_keys, dict):
+                turn_keys.pop(thread_id, None)
 
     async def _persist_incomplete_turn(
         self,

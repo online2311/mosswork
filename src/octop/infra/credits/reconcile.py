@@ -231,6 +231,31 @@ def reconciliation_overview(
             debt = _sum(
                 conn, "SELECT COALESCE(SUM(debt_micro_cny), 0) AS total FROM credit_accounts", []
             )
+        buckets: dict[str, dict[str, int]] = {}
+        for name in ("paid", "bonus", "promo", "comp"):
+            bucket_ledger = _sum(
+                conn,
+                "SELECT COALESCE(SUM(delta_micro_cny), 0) AS total FROM credit_ledger "
+                f"WHERE {grants_where} AND bucket = ?",
+                [*grant_params, name],
+            )
+            bucket_remaining = _sum(
+                conn,
+                "SELECT COALESCE(SUM(remaining_micro_cny), 0) AS total FROM credit_grants "
+                f"WHERE {grants_where} AND expired_at IS NULL AND bucket = ?",
+                [*grant_params, name],
+            )
+            buckets[name] = {
+                "ledger_micro_cny": bucket_ledger,
+                "remaining_micro_cny": bucket_remaining,
+                "error_micro_cny": bucket_ledger - bucket_remaining,
+            }
+        debt_side = _sum(
+            conn,
+            "SELECT COALESCE(SUM(delta_micro_cny), 0) AS total FROM credit_ledger "
+            f"WHERE {grants_where} AND grant_id IS NULL",
+            grant_params,
+        )
         ledger = conn.execute(
             f"""
             SELECT id, user_id, kind, delta_micro_cny, model_ref, created_at
@@ -265,6 +290,11 @@ def reconciliation_overview(
         "window_delta_micro_cny": 0 if window_row is None else int(window_row["total"]),
         "conservation_error_micro_cny": error,
         "conservation_ok": error == 0,
+        "buckets": buckets,
+        "debt_side_delta_micro_cny": debt_side,
+        "debt_accounts_micro_cny": debt,
+        "debt_side_error_micro_cny": debt_side + debt,
+        "global_conservation_error_micro_cny": error,
         "issued_cny": format_cny(issued_micro),
         "remaining_cny": format_cny(remaining),
         "consumed_cny": format_cny(consumed),

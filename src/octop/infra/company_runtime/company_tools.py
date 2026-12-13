@@ -53,12 +53,12 @@ async def transcribe(
     await svc.require_capability(task_id, STT_CAPABILITY)
     hold_id = await offload(begin_plugin_hold, svc.services.db, svc.owner, "asr", 1)
     try:
-        data = base64.b64decode(body["audio_base64"], validate=True)
-    except (ValueError, binascii.Error) as exc:
-        raise denied("company_speech_input_invalid", 422) from exc
-    if not data or len(data) > 25 * 1024 * 1024:
-        raise denied("company_speech_input_invalid", 422)
-    try:
+        try:
+            data = base64.b64decode(body["audio_base64"], validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise denied("company_speech_input_invalid", 422) from exc
+        if not data or len(data) > 25 * 1024 * 1024:
+            raise denied("company_speech_input_invalid", 422)
         result = await voice(svc).transcribe(
             data, mime=body["media_type"], language=body.get("language", "zh-CN")
         )
@@ -76,15 +76,20 @@ async def synthesize(
 ) -> dict[str, Any]:
     await offload(assert_plugin_allowed, svc.services.db, svc.owner, "tts")
     hold_id = await offload(begin_plugin_hold, svc.services.db, svc.owner, "tts", 1)
-    task = await svc.require_capability(task_id, TTS_CAPABILITY)
-    agent = await svc.media_agent(task["agent_id"])
-    operation = body["operation_id"]
-    old = await offload(
-        svc.repo.begin_operation,
-        task_id,
-        operation,
-        hashlib.sha256(encode({**body, "kind": "speech"}).encode()).hexdigest(),
-    )
+    try:
+        task = await svc.require_capability(task_id, TTS_CAPABILITY)
+        agent = await svc.media_agent(task["agent_id"])
+        operation = body["operation_id"]
+        old = await offload(
+            svc.repo.begin_operation,
+            task_id,
+            operation,
+            hashlib.sha256(encode({**body, "kind": "speech"}).encode()).hexdigest(),
+        )
+    except Exception:
+        if hold_id is not None:
+            await offload(release_hold, svc.services.db, hold_id)
+        raise
     if old:
         if hold_id is not None:
             await offload(release_hold, svc.services.db, hold_id)

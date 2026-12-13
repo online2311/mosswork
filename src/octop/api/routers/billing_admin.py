@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from octop.api.deps import get_server, require_admin, require_permission
 from octop.infra.credits.billing import format_cny, list_pricing, lookup_pricing
-from octop.infra.credits.cards import CardService
+from octop.infra.credits.cards import CardService, load_card_pepper
 from octop.infra.credits.recharge import RechargeService
 from octop.infra.db.repos._base import now_ts
 from octop.infra.errors import ErrorCode, MossworkError
@@ -20,14 +20,7 @@ router = APIRouter()
 
 
 def _pepper(server: Any) -> bytes:
-    secret = server.services.secret_repo.get("prepaid_card.pin_pepper")
-    if secret:
-        return secret
-    jwt = server.services.secret_repo.get("jwt") or b"mosswork-card"
-    import hashlib
-    import hmac
-
-    return hmac.new(jwt, b"prepaid-card-v1", hashlib.sha256).digest()
+    return load_card_pepper(server.services.secret_repo)
 
 
 def _cards(server: Any) -> CardService:
@@ -273,6 +266,34 @@ async def reject_refund(
     return _recharge(server).reject_refund(refund_id, actor_id=user.id)
 
 
+class ReverseBody(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)
+
+
+@router.post(
+    "/recharge-orders/{order_id}/reverse", summary="Reverse a credited order without a payout"
+)
+async def reverse_order(
+    order_id: int,
+    body: ReverseBody,
+    user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _recharge(server).reverse(order_id, actor_id=user.id, reason=body.reason)
+
+
+@router.get("/finance/reconciliation", summary="Three-way wallet conservation")
+async def finance_reconciliation(
+    _user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    from octop.infra.credits.reconcile import reconciliation_overview
+
+    return reconciliation_overview(
+        server.services.db, campaign_id=None, start=None, end=None, ledger_limit=20
+    )
+
+
 class PaidBody(BaseModel):
     payout_ref: str = Field(min_length=1)
 
@@ -367,6 +388,37 @@ async def unfreeze_card(
     server: Any = Depends(get_server),
 ) -> dict[str, str]:
     return _cards(server).set_status(card_no, "active", actor_id=user.id)
+
+
+class CardReturnBody(BaseModel):
+    identity_verified: bool
+    payee_name: str = Field(min_length=1, max_length=80)
+    payout_method: str = "original"
+
+
+@router.post("/cards/{card_no}/loss", summary="Report a named prepaid card lost")
+async def report_card_loss(
+    card_no: str,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _cards(server).report_loss(card_no, actor_id=user.id)
+
+
+@router.post("/cards/{card_no}/return", summary="Register a prepaid card return")
+async def return_card(
+    card_no: str,
+    body: CardReturnBody,
+    user: User = Depends(require_permission("billing.operate")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _cards(server).register_return(
+        card_no=card_no,
+        actor_id=user.id,
+        identity_verified=body.identity_verified,
+        payee_name=body.payee_name,
+        payout_method=body.payout_method,
+    )
 
 
 @router.post("/cards/{card_no}/void", summary="Void a prepaid card")
@@ -466,7 +518,7 @@ async def retry_unsettled(
     done = 0
     for hold_id in body.hold_ids:
         try:
-            settle_hold(server.services.db, hold_id, {})
+            settle_hold(server.services.db, hold_id)
             done += 1
         except MossworkError:
             continue
