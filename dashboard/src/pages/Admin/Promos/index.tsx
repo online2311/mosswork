@@ -86,6 +86,16 @@ type SmsConfig = {
   secret_key_set: boolean;
 };
 
+type LookupHit = {
+  voucher_code: string;
+  campaign_name: string;
+  campaign_slug: string;
+  status: string;
+  claimed_phone_masked: string | null;
+  claimed_at: number | null;
+  redeemed_at: number | null;
+};
+
 type Overview = {
   conservation_ok: boolean;
   conservation_error_micro_cny: number;
@@ -96,6 +106,9 @@ type Overview = {
   remaining_cny: string;
   expired_count: number;
   revoked_count: number;
+  sms_ok?: number;
+  sms_failed?: number;
+  sms_success_rate?: number | null;
   ledger: {
     id: number;
     user_id: number;
@@ -123,6 +136,30 @@ function statusColor(status: string): string {
   if (status === "paused") return "warning";
   if (status === "ended") return "error";
   return "default";
+}
+
+function reconciliationFilename(slug: string | null, timeZone: string) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const year = parts.find((part) => part.type === "year")?.value ?? "0000";
+  const month = parts.find((part) => part.type === "month")?.value ?? "00";
+  const day = parts.find((part) => part.type === "day")?.value ?? "00";
+  const stamp = `${year}${month}${day}`;
+  const safe = (slug ?? "").replace(/[^A-Za-z0-9_-]/g, "");
+  return safe
+    ? `reconciliation_${safe}_${stamp}.xlsx`
+    : `reconciliation_all_${stamp}.xlsx`;
+}
+
+function adjustTarget(account: string): { user_id?: number; phone?: string } {
+  const raw = account.trim();
+  if (/^1\d{10}$/.test(raw)) return { phone: raw };
+  if (/^\d+$/.test(raw)) return { user_id: Number(raw) };
+  return { phone: raw };
 }
 
 async function download(path: string, filename: string) {
@@ -161,6 +198,8 @@ export default function AdminPromosPage() {
   const [voucherTick, setVoucherTick] = useState(0);
   const [revokeTarget, setRevokeTarget] = useState<Voucher | null>(null);
   const [editTarget, setEditTarget] = useState<Campaign | null>(null);
+  const [lookup, setLookup] = useState<LookupHit | null>(null);
+  const [adjustOpen, setAdjustOpen] = useState(false);
   const pickedCampaign = useRef(false);
 
   const fail = useCallback(
@@ -353,14 +392,75 @@ export default function AdminPromosPage() {
     return kind;
   };
 
+  async function runLookup(raw: string) {
+    const q = raw.trim();
+    if (!q) {
+      setLookup(null);
+      return;
+    }
+    try {
+      const hit = await request<LookupHit>(
+        `/admin/promos/vouchers/lookup?q=${encodeURIComponent(q)}`,
+      );
+      setLookup(hit);
+      setLoadError("");
+    } catch (exc: unknown) {
+      setLookup(null);
+      fail(exc, t("promos.lookupFailed"));
+    }
+  }
+
+  function confirmAdjust(values: {
+    account: string;
+    delta_cny: string | number;
+    reason: string;
+    valid_days?: number;
+  }) {
+    const account = values.account.trim();
+    const amount = String(values.delta_cny);
+    Modal.confirm({
+      title: t("promos.adjustConfirmTitle"),
+      content: t("promos.adjustConfirm", { account, amount, reason: values.reason }),
+      okText: t("common.confirm"),
+      cancelText: t("common.cancel"),
+      onOk: async () => {
+        try {
+          await request("/admin/credits/adjust", {
+            method: "POST",
+            body: JSON.stringify({
+              ...adjustTarget(account),
+              delta_cny: amount,
+              reason: values.reason,
+              valid_days: values.valid_days ?? 365,
+            }),
+          });
+        } catch (exc: unknown) {
+          fail(exc, t("promos.adjustFailed"));
+          throw exc;
+        }
+        setAdjustOpen(false);
+        message.success(t("promos.adjustOk"));
+        if (activeTab === "reconcile") await loadOverview();
+      },
+    });
+  }
+
   async function exportFile(format: "csv" | "zip" | "xlsx") {
-    if (selected == null) return;
+    if (format !== "xlsx" && selected == null) return;
     setBusy(true);
     try {
       if (format === "xlsx") {
+        const slug =
+          selected == null
+            ? null
+            : (campaigns.find((row) => row.id === selected)?.slug ?? null);
+        const query =
+          selected == null
+            ? rangeQuery.replace(/^&/, "?")
+            : `?campaign_id=${selected}${rangeQuery}`;
         await download(
-          `/admin/promos/reconciliation/export.xlsx?campaign_id=${selected}${rangeQuery}`,
-          "reconciliation.xlsx",
+          `/admin/promos/reconciliation/export.xlsx${query === "?" ? "" : query}`,
+          reconciliationFilename(slug, timeZone),
         );
       } else {
         await download(
@@ -413,6 +513,14 @@ export default function AdminPromosPage() {
           value: String(overview.revoked_count),
           unit: t("promos.kpiUnitCount"),
         },
+        {
+          label: t("promos.kpiSmsRate"),
+          value:
+            overview.sms_success_rate == null
+              ? "—"
+              : (overview.sms_success_rate * 100).toFixed(1),
+          unit: overview.sms_success_rate == null ? "" : t("promos.kpiUnitPercent"),
+        },
       ]
     : [];
 
@@ -423,11 +531,49 @@ export default function AdminPromosPage() {
         title={t("promos.tabs.campaigns")}
         description={t("promos.campaignsHint")}
         actions={
-          <Button type="primary" onClick={() => setCreateOpen(true)}>
-            {t("promos.create")}
-          </Button>
+          <Space>
+            <Button onClick={() => setAdjustOpen(true)}>{t("promos.adjust")}</Button>
+            <Button type="primary" onClick={() => setCreateOpen(true)}>
+              {t("promos.create")}
+            </Button>
+          </Space>
         }
       />
+      <div className={styles.toolbar}>
+        <Input.Search
+          allowClear
+          placeholder={t("promos.lookupPlaceholder")}
+          enterButton={t("promos.lookup")}
+          onSearch={(value) => void runLookup(value)}
+          style={{ maxWidth: 420 }}
+        />
+      </div>
+      {lookup ? (
+        <div className={styles.lookup}>
+          <Typography.Text strong>{lookup.voucher_code}</Typography.Text>
+          <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+            {t("promos.lookupCampaign")}: {lookup.campaign_name} ({lookup.campaign_slug})
+          </Typography.Paragraph>
+          <Space wrap>
+            <Tag color={voucherColor(lookup.status)}>{voucherLabel(lookup.status)}</Tag>
+            <span>
+              {t("promos.lookupPhone")}: {lookup.claimed_phone_masked || t("promos.lookupNone")}
+            </span>
+            <span>
+              {t("promos.lookupClaimedAt")}:{" "}
+              {lookup.claimed_at
+                ? formatServerDateTime(lookup.claimed_at, timeZone)
+                : t("promos.lookupNone")}
+            </span>
+            <span>
+              {t("promos.lookupRedeemedAt")}:{" "}
+              {lookup.redeemed_at
+                ? formatServerDateTime(lookup.redeemed_at, timeZone)
+                : t("promos.lookupNone")}
+            </span>
+          </Space>
+        </div>
+      ) : null}
       {loadError && activeTab === "campaigns" ? (
         <Alert type="error" showIcon message={loadError} />
       ) : null}
@@ -602,7 +748,6 @@ export default function AdminPromosPage() {
         ) : null}
         <Button
           icon={<Download size={14} />}
-          disabled={selected == null}
           loading={busy}
           onClick={() => void exportFile("xlsx")}
         >
@@ -879,6 +1024,59 @@ export default function AdminPromosPage() {
       tabBar={<TabBar tabs={TABS} activeKey={activeTab} onChange={selectTab} />}
     >
       {body}
+      <Modal
+        title={t("promos.adjustTitle")}
+        open={adjustOpen}
+        onCancel={() => setAdjustOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Form
+          layout="vertical"
+          initialValues={{ valid_days: 365 }}
+          onFinish={(values: {
+            account: string;
+            delta_cny: string | number;
+            reason: string;
+            valid_days?: number;
+          }) => confirmAdjust(values)}
+        >
+          <Form.Item
+            name="account"
+            label={t("promos.adjustAccount")}
+            rules={[{ required: true }]}
+          >
+            <Input placeholder={t("promos.adjustAccountHint")} />
+          </Form.Item>
+          <Form.Item
+            name="delta_cny"
+            label={t("promos.adjustAmount")}
+            rules={[{ required: true }]}
+          >
+            <InputNumber stringMode step="0.01" style={{ width: "100%" }} />
+          </Form.Item>
+          <Form.Item
+            name="valid_days"
+            label={t("promos.adjustDays")}
+            rules={[{ required: true }]}
+          >
+            <InputNumber min={1} style={{ width: "100%" }} />
+          </Form.Item>
+          <Form.Item
+            name="reason"
+            label={t("promos.adjustReason")}
+            rules={[{ required: true }]}
+          >
+            <Input.TextArea rows={3} maxLength={500} />
+          </Form.Item>
+          <Space>
+            <Button onClick={() => setAdjustOpen(false)}>{t("common.cancel")}</Button>
+            <Button htmlType="submit" type="primary">
+              {t("promos.adjust")}
+            </Button>
+          </Space>
+        </Form>
+      </Modal>
       <Modal
         title={t("promos.createTitle")}
         open={createOpen}

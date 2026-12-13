@@ -1,4 +1,4 @@
-"""Daily credit-grant expiry, including accounts that are not currently chatting."""
+"""Daily credit-grant expiry and claimed-voucher expiry."""
 
 from __future__ import annotations
 

@@ -92,7 +92,7 @@ def test_schema_defaults_and_user_delete_is_restricted(tmp_path: Path) -> None:
         auto = conn.execute(
             "SELECT auto_redeem_on_claim FROM promo_campaigns WHERE slug = 'default-switch'"
         ).fetchone()[0]
-    assert version == 40
+    assert version == 41
     assert auto == 1
     detail = _campaign(pool, admin)
     batch = PromoService(pool).issue_batch(
@@ -447,8 +447,14 @@ def test_server_tool_guard_rejects_external_shell_without_sandbox(
             {"name": "desktop_screenshot"},
         ],
     )
+    # Desktop-local names stay on the model catalog. Server execution is still
+    # refused above when isolation is off.
     assert [item.get("name") or item["function"]["name"] for item in visible] == [
-        "ask_user_question"
+        "execute",
+        "ls",
+        "glob",
+        "grep",
+        "ask_user_question",
     ]
     hidden = event_registration_denylist()
     assert {"execute", "ls", "glob", "grep", "browser_use", "desktop_screenshot"} <= hidden
@@ -592,3 +598,257 @@ def test_sms_sender_is_injected(tmp_path: Path) -> None:
     )
     assert sender.sent == [("13800138000", "482910")]
     assert service.verify("13800138000", "event_claim", "482910") == "13800138000"
+    with pool.connect() as conn:
+        status = conn.execute("SELECT status FROM phone_sms_sends").fetchone()[0]
+    assert status == "ok"
+
+
+def test_sms_failure_is_kept_and_success_rate_counts_it(tmp_path: Path) -> None:
+    from octop.infra.auth.sms_delivery import SmsSender
+    from octop.infra.credits.reconcile import reconciliation_overview
+
+    class Down(SmsSender):
+        def send(self, phone: str, code: str) -> None:
+            raise RuntimeError("provider down")
+
+    pool, _admin = _db(tmp_path)
+    failing = PhoneSmsService(pool, secret="test-secret", sender=Down())
+    with pytest.raises(MossworkError) as failed:
+        failing.send_code(
+            "13800138000", "login", client_ip="10.0.0.8", code_factory=lambda: "111111"
+        )
+    assert failed.value.code is ErrorCode.SMS_NOT_CONFIGURED
+    PhoneSmsService(pool, secret="test-secret", sender=MockSmsSender()).send_code(
+        "13800138000",
+        "login",
+        client_ip="10.0.0.8",
+        now=1_700_000_100,
+        code_factory=lambda: "222222",
+    )
+    with pool.connect() as conn:
+        rows = conn.execute("SELECT status FROM phone_sms_sends ORDER BY id").fetchall()
+        codes = conn.execute("SELECT COUNT(*) AS n FROM phone_sms_codes").fetchone()
+    assert [row["status"] for row in rows] == ["failed", "ok"]
+    assert int(codes["n"]) == 1
+    overview = reconciliation_overview(pool, campaign_id=None, start=None, end=None)
+    assert overview["sms_ok"] == 1
+    assert overview["sms_failed"] == 1
+    assert overview["sms_success_rate"] == 0.5
+
+
+def test_failed_sms_does_not_consume_the_hourly_allowance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from octop.infra.auth.sms_delivery import SmsSender
+
+    class Down(SmsSender):
+        def send(self, phone: str, code: str) -> None:
+            raise RuntimeError("provider down")
+
+    monkeypatch.setenv("MOSSWORK_SMS_HOURLY_LIMIT", "1")
+    pool, _admin = _db(tmp_path)
+    failing = PhoneSmsService(pool, secret="test-secret", sender=Down())
+    with pytest.raises(MossworkError):
+        failing.send_code(
+            "13800138009", "login", client_ip="", now=50, code_factory=lambda: "111111"
+        )
+    PhoneSmsService(pool, secret="test-secret", sender=MockSmsSender()).send_code(
+        "13800138009", "login", client_ip="", now=51, code_factory=lambda: "222222"
+    )
+
+
+def test_grant_role_is_locked_to_external_event_user(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    service = PromoService(pool)
+    with pytest.raises(MossworkError) as denied:
+        _campaign(pool, admin, slug="other-role", grant_role_id="user")
+    assert denied.value.details["reason"] == "grant_role_locked"
+    created = _campaign(pool, admin, slug="locked")
+    with pytest.raises(MossworkError):
+        service.update_campaign(int(created["id"]), {"grant_role_id": "admin"}, actor_id=admin)
+    updated = service.update_campaign(
+        int(created["id"]),
+        {"grant_role_id": "external_event_user", "name": "仍是活动用户"},
+        actor_id=admin,
+    )
+    assert updated["grant_role_id"] == "external_event_user"
+    assert updated["name"] == "仍是活动用户"
+
+
+def test_support_lookup_masks_the_phone(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    detail = _campaign(pool, admin, slug="lookup", auto_redeem_on_claim=False)
+    service = PromoService(pool)
+    service.issue_batch(int(detail["id"]), count=1, batch_no="B", code_prefix="EVT", actor_id=admin)
+    with pool.connect() as conn:
+        row = conn.execute("SELECT voucher_code, qr_token FROM promo_vouchers").fetchone()
+    claimed = service.claim(
+        qr_token=str(row["qr_token"]), phone="13812341234", display_name="李四", now=1_700_000_000
+    )
+    by_code = service.lookup_voucher(str(row["voucher_code"]))
+    by_token = service.lookup_voucher(str(row["qr_token"]))
+    assert by_code == by_token
+    assert by_code["voucher_code"] == claimed["voucher_code"]
+    assert by_code["campaign_slug"] == "lookup"
+    assert by_code["status"] == "claimed"
+    assert by_code["claimed_phone_masked"] == "138****1234"
+    assert by_code["claimed_at"] == 1_700_000_000
+    assert by_code["redeemed_at"] is None
+    with pytest.raises(MossworkError) as missing:
+        service.lookup_voucher("does-not-exist")
+    assert missing.value.code is ErrorCode.VOUCHER_NOT_FOUND
+
+
+def test_claimed_vouchers_expire_with_the_campaign_and_paused_redeem_is_rejected(
+    tmp_path: Path,
+) -> None:
+    from octop.infra.credits.billing import expire_all_due
+
+    pool, admin = _db(tmp_path)
+    service = PromoService(pool)
+    detail = _campaign(pool, admin, slug="lapse", auto_redeem_on_claim=False, ends_at=1_700_000_100)
+    service.issue_batch(int(detail["id"]), count=2, batch_no="B", code_prefix="EVT", actor_id=admin)
+    with pool.connect() as conn:
+        rows = conn.execute(
+            "SELECT voucher_code, qr_token FROM promo_vouchers ORDER BY id"
+        ).fetchall()
+    first = service.claim(
+        qr_token=str(rows[0]["qr_token"]), phone="13800138001", display_name="甲", now=1_700_000_000
+    )
+    second = service.claim(
+        qr_token=str(rows[1]["qr_token"]), phone="13800138002", display_name="乙", now=1_700_000_000
+    )
+    service.update_campaign(int(detail["id"]), {"status": "paused"}, actor_id=admin)
+    with pytest.raises(MossworkError) as paused:
+        service.redeem(
+            user_id=int(first["user_id"]),
+            voucher_code=str(rows[0]["voucher_code"]),
+            phone="13800138001",
+            now=1_700_000_050,
+        )
+    assert paused.value.code is ErrorCode.CAMPAIGN_INACTIVE
+    service.update_campaign(int(detail["id"]), {"status": "ended"}, actor_id=admin)
+    assert expire_all_due(pool, now=1_700_000_050) == 0
+    with pool.connect() as conn:
+        statuses = {
+            str(row["voucher_code"]): str(row["status"])
+            for row in conn.execute("SELECT voucher_code, status FROM promo_vouchers").fetchall()
+        }
+    assert statuses[str(rows[0]["voucher_code"])] == "expired"
+    assert statuses[str(rows[1]["voucher_code"])] == "expired"
+    with pytest.raises(MossworkError) as expired:
+        service.redeem(
+            user_id=int(second["user_id"]),
+            voucher_code=str(rows[1]["voucher_code"]),
+            phone="13800138002",
+            now=1_700_000_060,
+        )
+    assert expired.value.code is ErrorCode.VOUCHER_EXPIRED
+
+
+def test_direct_code_redeem_can_be_switched_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool, admin = _db(tmp_path)
+    detail = _campaign(pool, admin, slug="hand", auto_redeem_on_claim=False)
+    service = PromoService(pool)
+    service.issue_batch(int(detail["id"]), count=1, batch_no="B", code_prefix="EVT", actor_id=admin)
+    with pool.connect() as conn:
+        code = str(conn.execute("SELECT voucher_code FROM promo_vouchers").fetchone()[0])
+    user_id = UserRepo(pool).create(username="holder", password_hash="x", role="user")
+    monkeypatch.setenv("MOSSWORK_PROMO_ALLOW_DIRECT_CODE_REDEEM", "0")
+    with pytest.raises(MossworkError) as blocked:
+        service.redeem(user_id=user_id, voucher_code=code, phone="13800138003", now=1_700_000_000)
+    assert blocked.value.code is ErrorCode.DIRECT_CODE_REDEEM_DISABLED
+    monkeypatch.setenv("MOSSWORK_PROMO_ALLOW_DIRECT_CODE_REDEEM", "true")
+    redeemed = service.redeem(
+        user_id=user_id, voucher_code=code, phone="13800138003", now=1_700_000_000
+    )
+    assert redeemed["status"] == "redeemed"
+
+
+def test_reconciliation_filename_uses_slug_and_day() -> None:
+    from octop.infra.credits.reconcile import reconciliation_filename
+
+    assert reconciliation_filename("yuanshishu-2026", "20261213") == (
+        "reconciliation_yuanshishu-2026_20261213.xlsx"
+    )
+    assert reconciliation_filename(None, "20261213") == "reconciliation_all_20261213.xlsx"
+
+
+def test_visible_event_tools_keep_desktop_locals_and_drop_host_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from octop.infra.company_runtime.local import ReceiptMiddleware
+    from octop.infra.credits.guards import DESKTOP_LOCAL_TOOLS
+
+    monkeypatch.delenv("MOSSWORK_AGENT_ISOLATION", raising=False)
+    assert DESKTOP_LOCAL_TOOLS == ReceiptMiddleware.ALLOWED
+    pool, admin = _db(tmp_path)
+    owner = UserRepo(pool).create(username="guest", password_hash="x", role="external_event_user")
+    tools = [
+        {"name": "execute"},
+        {"name": "company_web_search"},
+        {"name": "send_local_file"},
+        {"name": "browser_use"},
+        {"name": "desktop_screenshot"},
+        {"name": "acp_runner"},
+        {"name": "read_env_file"},
+        {"name": "write_env_file"},
+        {"name": "shell"},
+        {"name": "execute", "transport": "stdio", "command": "npx host-mcp"},
+    ]
+    visible = visible_event_tools(pool, owner, tools)
+    names = [tool["name"] for tool in visible]
+    assert names == ["execute", "company_web_search", "send_local_file"]
+    assert visible_event_tools(pool, admin, tools) == tools
+    with pytest.raises(MossworkError) as denied:
+        assert_server_tools(pool, owner, [{"name": "execute"}])
+    assert denied.value.status == 403
+
+
+async def test_claim_bootstraps_a_reused_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from octop.api.routers import event_promos
+
+    bootstrapped: list[int] = []
+
+    async def bootstrap(server: object, *, user_id: int, locale: str) -> None:
+        del server, locale
+        bootstrapped.append(user_id)
+
+    class Promo:
+        def claim(self, **kwargs: object) -> dict[str, object]:
+            del kwargs
+            return {
+                "is_new_user": False,
+                "auto_redeemed": True,
+                "user_id": 42,
+                "status": "redeemed",
+            }
+
+    class Sms:
+        def verify(self, phone: str, purpose: str, code: str) -> str:
+            del phone, purpose, code
+            return "13800138000"
+
+    monkeypatch.setattr(event_promos, "try_bootstrap_default_agent", bootstrap)
+    monkeypatch.setattr(event_promos, "_promo", lambda _server: Promo())
+    monkeypatch.setattr(event_promos, "_burst", lambda _ip: None)
+    monkeypatch.setattr(event_promos, "_client_ip", lambda _request: "127.0.0.1")
+    monkeypatch.setattr(event_promos.PhoneSmsService, "from_services", lambda _services: Sms())
+    result = await event_promos.claim_voucher(
+        event_promos.ClaimBody(
+            qr_token="qr-token-1",
+            phone="13800138000",
+            code="123456",
+            captcha_token="mock",
+        ),
+        request=SimpleNamespace(),  # type: ignore[arg-type]
+        response=SimpleNamespace(headers={}),  # type: ignore[arg-type]
+        server=SimpleNamespace(services=SimpleNamespace()),
+    )
+    assert bootstrapped == [42]
+    assert result["auto_redeemed"] is True
+    assert "user_id" not in result

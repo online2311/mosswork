@@ -84,6 +84,11 @@ def build_reconciliation_xlsx(
         ["issued_cny", format_cny(sum(int(row["initial_micro_cny"]) for row in grants))]
     )
     overview.append(["remaining_cny", format_cny(remaining)])
+    sms = _sms_delivery(db)
+    overview.append(["sms_ok", sms["sms_ok"]])
+    overview.append(["sms_failed", sms["sms_failed"]])
+    rate = "" if sms["sms_success_rate"] is None else sms["sms_success_rate"]
+    overview.append(["sms_success_rate", rate])
 
     balances = book.create_sheet("balances")
     balances.append(["user_id", "remaining_micro_cny", "remaining_cny"])
@@ -218,6 +223,7 @@ def reconciliation_overview(
         "expired_count": counts["expired"],
         "revoked_count": counts["revoked"],
         "unclaimed_count": counts["unclaimed"],
+        **_sms_delivery(db),
         "ledger": [
             {
                 "id": int(row["id"]),
@@ -229,6 +235,51 @@ def reconciliation_overview(
             }
             for row in ledger
         ],
+    }
+
+
+def reconciliation_filename(slug: str | None, day: str) -> str:
+    """PRD workbook name: ``reconciliation_{slug}_{YYYYMMDD}.xlsx``.
+
+    A global export uses ``reconciliation_all_{YYYYMMDD}.xlsx``.
+    """
+    stamp = day if len(day) == 8 and day.isdigit() else "00000000"
+    if not slug:
+        return f"reconciliation_all_{stamp}.xlsx"
+    safe = "".join(ch for ch in slug if ch.isalnum() or ch in "-_") or "campaign"
+    return f"reconciliation_{safe}_{stamp}.xlsx"
+
+
+def reconciliation_download_name(db: DatabasePool, campaign_id: int | None, day: str) -> str:
+    slug = None
+    if campaign_id is not None:
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT slug FROM promo_campaigns WHERE id = ?", (campaign_id,)
+            ).fetchone()
+        if row is None:
+            raise MossworkError(ErrorCode.NOT_FOUND, "campaign not found")
+        slug = str(row["slug"])
+    return reconciliation_filename(slug, day)
+
+
+def _sms_delivery(db: DatabasePool) -> dict[str, Any]:
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT
+              SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_n,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_n
+            FROM phone_sms_sends
+            """
+        ).fetchone()
+    ok = 0 if row is None or row["ok_n"] is None else int(row["ok_n"])
+    failed = 0 if row is None or row["failed_n"] is None else int(row["failed_n"])
+    finished = ok + failed
+    return {
+        "sms_ok": ok,
+        "sms_failed": failed,
+        "sms_success_rate": None if finished == 0 else ok / finished,
     }
 
 

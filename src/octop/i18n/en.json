@@ -590,7 +590,8 @@
     "CREDIT_STREAM_LIMIT": "Too many conversations are running at once. Wait for one to finish and try again.",
     "SMS_RATE_LIMITED": "Too many requests. Try again later.",
     "HANDOFF_INVALID": "This sign-in link has expired or was already used.",
-    "CREDIT_ADJUST_INSUFFICIENT": "The account balance is too low to deduct the requested amount."
+    "CREDIT_ADJUST_INSUFFICIENT": "The account balance is too low to deduct the requested amount.",
+    "DIRECT_CODE_REDEEM_DISABLED": "Direct redemption of an unclaimed code is disabled. Claim the card first."
   },
   "desktop": {
     "install_log_deps": "Installing Python dependencies…",

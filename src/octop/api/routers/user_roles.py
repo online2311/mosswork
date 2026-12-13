@@ -196,7 +196,7 @@ def public_role(row: UserRoleRow, *, avatar_url: str | None = None) -> dict[str,
         "permissions": permissions,
         "policies": policies,
         "deletable": row.user_role_id not in BUILTIN_USER_ROLE_IDS,
-        "immutable": row.is_admin,
+        "immutable": row.is_immutable,
         "workspace_root_dir": workspace_root_dir,
         "token_quota": token_quota,
         "max_agents": max_agents,
@@ -272,7 +272,7 @@ async def patch_user_role(
 
         avatar_icon = clean_avatar_icon(body.avatar_icon)
         delete_profile_avatar(server.services.paths.role_avatars_dir, user_role_id)
-    if current.is_admin:
+    if current.is_immutable:
         if name is None and description is ... and avatar_icon is ...:
             return _public(server, current)
         try:

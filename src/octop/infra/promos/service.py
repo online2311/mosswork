@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 import secrets
 import zipfile
 from typing import Any
@@ -24,6 +25,42 @@ from octop.infra.utils.ulid import new_ulid
 _QR_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 _CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 EXTERNAL_EVENT_ROLE = "external_event_user"
+
+
+def allow_direct_code_redeem() -> bool:
+    """Plaintext voucher_code may redeem an unclaimed card in one step.
+
+    Default is on so existing hand-entry keeps working. Set
+    ``MOSSWORK_PROMO_ALLOW_DIRECT_CODE_REDEEM=0`` to require a claim first.
+    Claimed cards can still be redeemed by their owner.
+    """
+    raw = os.environ.get("MOSSWORK_PROMO_ALLOW_DIRECT_CODE_REDEEM", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _locked_event_role(value: object) -> str:
+    role = EXTERNAL_EVENT_ROLE if value is None or str(value).strip() == "" else str(value).strip()
+    if role != EXTERNAL_EVENT_ROLE:
+        raise MossworkError(
+            ErrorCode.FORBIDDEN,
+            "grant role must be external_event_user",
+            status=400,
+            details={"reason": "grant_role_locked"},
+        )
+    return EXTERNAL_EVENT_ROLE
+
+
+def mask_phone(phone: str | None) -> str | None:
+    if phone is None:
+        return None
+    text = str(phone).strip()
+    if not text:
+        return None
+    if len(text) < 7:
+        return "*" * len(text)
+    return f"{text[:3]}****{text[-4:]}"
+
+
 _HANDOFF_TTL = 300
 
 
@@ -58,7 +95,7 @@ class PromoService:
         amount = int(body["amount_micro_cny"])
         auto = 1 if body.get("auto_redeem_on_claim", True) else 0
         billing = 1 if body.get("require_credit_billing", True) else 0
-        role = body.get("grant_role_id") or EXTERNAL_EVENT_ROLE
+        role = _locked_event_role(body.get("grant_role_id"))
         refs = json.dumps(list(body.get("grant_model_refs") or []), ensure_ascii=False)
         with self._db.transaction() as conn:
             row = conn.execute(
@@ -96,6 +133,9 @@ class PromoService:
     def update_campaign(
         self, campaign_id: int, body: dict[str, Any], *, actor_id: int
     ) -> dict[str, Any]:
+        if "grant_role_id" in body:
+            body = dict(body)
+            body["grant_role_id"] = _locked_event_role(body.get("grant_role_id"))
         ts = now_ts()
         sets: list[str] = []
         params: list[Any] = []
@@ -245,6 +285,35 @@ class PromoService:
             for row in rows
         ]
 
+    def lookup_voucher(self, query: str) -> dict[str, Any]:
+        raw = query.strip()
+        if not raw:
+            raise MossworkError(ErrorCode.VOUCHER_NOT_FOUND, "voucher not found")
+        with self._db.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT v.voucher_code, v.status, v.claimed_at, v.redeemed_at,
+                       c.id AS campaign_id, c.slug, c.name, u.phone
+                FROM promo_vouchers v
+                JOIN promo_campaigns c ON c.id = v.campaign_id
+                LEFT JOIN users u ON u.id = v.claimed_by_user_id
+                WHERE v.voucher_code = ? OR v.qr_token = ?
+                """,
+                (raw, raw),
+            ).fetchone()
+        if row is None:
+            raise MossworkError(ErrorCode.VOUCHER_NOT_FOUND, "voucher not found")
+        return {
+            "voucher_code": str(row["voucher_code"]),
+            "campaign_id": int(row["campaign_id"]),
+            "campaign_slug": str(row["slug"]),
+            "campaign_name": str(row["name"]),
+            "status": str(row["status"]),
+            "claimed_phone_masked": mask_phone(None if row["phone"] is None else str(row["phone"])),
+            "claimed_at": row["claimed_at"],
+            "redeemed_at": row["redeemed_at"],
+        }
+
     def export_rows(self, campaign_id: int, batch_no: str | None = None) -> list[dict[str, str]]:
         sql = "SELECT * FROM promo_vouchers WHERE campaign_id = ?"
         params: list[Any] = [campaign_id]
@@ -378,6 +447,11 @@ class PromoService:
             if status == "claimed" and owner is not None and int(owner) != user_id:
                 raise MossworkError(ErrorCode.VOUCHER_OWNER_MISMATCH, "voucher owner mismatch")
             if status == "unclaimed":
+                if not allow_direct_code_redeem():
+                    raise MossworkError(
+                        ErrorCode.DIRECT_CODE_REDEEM_DISABLED,
+                        "direct code redeem is disabled",
+                    )
                 if not _campaign_open(campaign, ts):
                     raise MossworkError(ErrorCode.CAMPAIGN_INACTIVE, "campaign inactive")
                 self._assert_claim_limit(conn, campaign, user_id, exclude_voucher_id=None)
@@ -391,6 +465,10 @@ class PromoService:
                     """,
                     (user_id, claimed_phone, ts, int(voucher["id"])),
                 )
+            elif status == "claimed" and not _campaign_open(campaign, ts):
+                if campaign["ends_at"] is not None and ts > int(campaign["ends_at"]):
+                    raise MossworkError(ErrorCode.VOUCHER_EXPIRED, "voucher expired")
+                raise MossworkError(ErrorCode.CAMPAIGN_INACTIVE, "campaign inactive")
             self._redeem_locked(
                 conn, voucher_id=int(voucher["id"]), user_id=user_id, campaign=campaign, now=ts
             )

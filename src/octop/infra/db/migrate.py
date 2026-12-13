@@ -1045,9 +1045,9 @@ def _create_user_role_table(db: DatabasePool) -> None:
 
 
 def _seed_user_roles(db: DatabasePool) -> None:
-    """Ensure locked built-in admin and user role templates exist.
+    """Ensure locked built-in admin, user, and external event role templates exist.
 
-    Both ids are immutable product constants matching ``users.role`` values.
+    These ids are product constants matching ``users.role`` values.
     Existing users are never rewritten.
     """
     if not _table_exists(db, "user_role"):
@@ -1081,6 +1081,20 @@ def _seed_user_roles(db: DatabasePool) -> None:
                 "user_role_id, user_role_name, permissions, policies, created_at, updated_at"
                 ") VALUES ('user', ?, ?, '[]', ?, ?)",
                 ("用户", payload, ts, ts),
+            )
+    with db.connect() as conn:
+        event_role = conn.execute(
+            "SELECT id FROM user_role WHERE user_role_id = ?",
+            ("external_event_user",),
+        ).fetchone()
+    if event_role is None:
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO user_role("
+                "user_role_id, user_role_name, description, permissions, policies, "
+                "created_at, updated_at"
+                ") VALUES ('external_event_user', ?, ?, '[]', '[]', ?, ?)",
+                ("活动用户", "外部活动账号，只读内置角色，不可删除。", ts, ts),
             )
 
 
@@ -2029,7 +2043,11 @@ def _grant_default_nav_permissions(db: DatabasePool) -> None:
                 )
 
     grant("users", "id", "role <> 'admin'")
-    grant("user_role", "id", "user_role_id <> 'admin'")
+    grant(
+        "user_role",
+        "id",
+        "user_role_id NOT IN ('admin', 'external_event_user')",
+    )
     with db.transaction() as conn:
         if db.dialect == "postgresql":
             conn.execute(

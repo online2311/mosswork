@@ -50,6 +50,13 @@ docker compose --env-file docker/event.env -f docker/docker-compose.event.yml --
 - 并发流式上限 `MOSSWORK_CREDIT_MAX_CONCURRENT_STREAMS` 会被限制在 2–3，默认 3。计数在单个进程内，多 worker 时每个进程各自计数。
 - 最低可用余额 `MOSSWORK_CREDIT_MIN_BALANCE_MICRO` 默认 50000（¥0.05）。
 - 负向调账余额不足时默认拒绝。`MOSSWORK_CREDIT_ADJUST_ALLOW_PARTIAL=1` 时按实扣记账。
+- 手输明文 `voucher_code` 直接核销尚未领取的券，默认允许（`MOSSWORK_PROMO_ALLOW_DIRECT_CODE_REDEEM=true`），与当前兑换接口行为一致。设为 `0` / `false` 后，`POST /api/credits/redeem` 对 `unclaimed` 券返回 `DIRECT_CODE_REDEEM_DISABLED`，必须先在活动页领取。已经领取、属于当前账号的券仍可兑换。
+
+短信发送会写入 `phone_sms_sends.status`（`ok` / `failed` / `pending`）。发送失败保留失败记录并删掉未使用的验证码，失败次数不计入每小时成功发送上限。对账看板的短信发送成功率是 `ok / (ok + failed)`，与所选活动无关。
+
+对账 Excel 文件名为 `reconciliation_{slug}_{YYYYMMDD}.xlsx`，日期按服务器时区。不指定活动时为 `reconciliation_all_{YYYYMMDD}.xlsx`。
+
+Schema 041 只给 `phone_sms_sends` 增加 `status`。已经执行过的 040 不要再改。
 
 ## 上线前确认
 

@@ -7,7 +7,7 @@ import threading
 from typing import Any
 
 from octop.infra.agents.settings.tool_catalog import BUILTIN_TOOL_CATALOG
-from octop.infra.backend.isolation import HOST_TOOLS, isolation_enabled
+from octop.infra.backend.isolation import HOST_TOOLS, host_mcp, isolation_enabled
 from octop.infra.credits.billing import (
     PLUGIN_PREFIX,
     assert_credit_precheck,
@@ -40,6 +40,36 @@ _SANDBOX_WORKSPACE_TOOLS = frozenset(
 
 # Host shell names. These are never the sandbox workspace tool (that name is execute).
 _HOST_SHELL_ALIASES = frozenset({"shell", "bash", "terminal"})
+
+# Tools the desktop client executes on the user's machine.
+# Must stay equal to ReceiptMiddleware.ALLOWED in company_runtime/local.py.
+# The web harness still refuses these names through assert_server_tools when
+# isolation is off; this set only keeps them on the model catalog.
+DESKTOP_LOCAL_TOOLS = frozenset(
+    {
+        "execute",
+        "ls",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "glob",
+        "grep",
+        "write_todos",
+        "current_time",
+        "memory_search",
+        "memory_get",
+        "remember",
+        "search_knowledge",
+        "company_generate_image",
+        "company_generate_video",
+        "company_synthesize_speech",
+        "company_transcribe_audio",
+        "company_web_search",
+        "send_local_file",
+        "load_company_skill",
+        "company_connector_call",
+    }
+)
 _PLUGIN_TOOLS = {
     "web_search": "web_search",
     "company_web_search": "web_search",
@@ -150,14 +180,28 @@ def event_registration_denylist() -> frozenset[str]:
 
 
 def visible_event_tools(db: DatabasePool, user_id: int, tools: Any) -> list[Any]:
-    """Drop server tools from a model catalog. Other roles keep the original list."""
+    """Filter the catalog the desktop client asked the model to see.
+
+    External event accounts keep desktop-local tools (they run on the client)
+    and conversation tools. Host tools and host stdio MCP stay off the catalog.
+    Other roles keep the original list. This does not authorize server execution.
+    """
     if not isinstance(tools, list):
         return []
     with db.connect() as conn:
         external = is_external_event_user(conn, user_id)
     if not external:
         return list(tools)
-    return [tool for tool in tools if is_event_tool_allowed(_tool_label(tool))]
+    visible: list[Any] = []
+    for tool in tools:
+        if host_mcp(tool):
+            continue
+        label = _tool_label(tool)
+        if label in HOST_TOOLS or label in _HOST_SHELL_ALIASES:
+            continue
+        if label in DESKTOP_LOCAL_TOOLS or is_event_tool_allowed(label):
+            visible.append(tool)
+    return visible
 
 
 def _tool_label(tool: Any) -> str:

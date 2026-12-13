@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from octop.api.deps import current_user, get_server, require_admin
 from octop.infra.agents.experts.default_agent import try_bootstrap_default_agent
@@ -22,6 +22,7 @@ from octop.infra.credits.billing import (
 )
 from octop.infra.db.repos._base import now_ts
 from octop.infra.errors import ErrorCode, MossworkError
+from octop.infra.identity.phone_auth import normalize_phone
 from octop.infra.promos.service import PromoService
 from octop.infra.users.identity import User
 from octop.infra.users.model_access import ModelAccess
@@ -81,10 +82,17 @@ class SmsTestBody(BaseModel):
 
 
 class AdjustBody(BaseModel):
-    user_id: int
+    user_id: int | None = None
+    phone: str | None = None
     delta_cny: str
     valid_days: int = 365
     reason: str = Field(min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def _target(self) -> AdjustBody:
+        if self.user_id is None and not (self.phone or "").strip():
+            raise ValueError("user_id or phone is required")
+        return self
 
 
 def _services_promo(server: Any) -> PromoService:
@@ -219,6 +227,21 @@ async def test_sms(
     return payload
 
 
+def _adjust_user_id(server: Any, body: AdjustBody) -> int:
+    if body.user_id is not None:
+        row = server.services.user_repo.get(body.user_id)
+        if row is None:
+            raise MossworkError(ErrorCode.NOT_FOUND, "user not found")
+        return body.user_id
+    phone = normalize_phone(body.phone)
+    if phone is None:
+        raise MossworkError(ErrorCode.PHONE_AUTH_FAILED, "invalid phone", status=400)
+    row = server.services.user_repo.get_by_phone(phone)
+    if row is None:
+        raise MossworkError(ErrorCode.NOT_FOUND, "user not found")
+    return int(row.id)
+
+
 @admin_router.post("/credits/adjust", summary="Manual credit adjustment")
 async def adjust(
     body: AdjustBody,
@@ -227,7 +250,7 @@ async def adjust(
 ) -> dict[str, Any]:
     applied = manual_adjust(
         server.services.db,
-        user_id=body.user_id,
+        user_id=_adjust_user_id(server, body),
         delta_micro=cny_to_micro(body.delta_cny),
         valid_days=body.valid_days,
         reason=body.reason,

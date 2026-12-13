@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import threading
 import time
+from datetime import datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import Response as RawResponse
@@ -18,7 +20,11 @@ from octop.infra.agents.experts.default_agent import try_bootstrap_default_agent
 from octop.infra.auth.phone_sms import PhoneSmsService
 from octop.infra.auth.turnstile import public_turnstile
 from octop.infra.credits.billing import cny_to_micro
-from octop.infra.credits.reconcile import build_reconciliation_xlsx, reconciliation_overview
+from octop.infra.credits.reconcile import (
+    build_reconciliation_xlsx,
+    reconciliation_download_name,
+    reconciliation_overview,
+)
 from octop.infra.errors import ErrorCode, MossworkError
 from octop.infra.users.identity import User
 
@@ -137,7 +143,7 @@ async def claim_voucher(
         display_name=body.display_name,
     )
     user_id = int(result.pop("user_id"))
-    if result.get("is_new_user"):
+    if result.get("is_new_user") or result.get("auto_redeemed"):
         await try_bootstrap_default_agent(server, user_id=user_id, locale="zh")
     return result
 
@@ -264,6 +270,28 @@ async def revoke_voucher(
     return _promo(server).revoke(voucher_id, actor_id=user.id, note=body.note)
 
 
+@admin_router.get("/vouchers/lookup", summary="Look up a voucher by code or QR token")
+async def lookup_voucher(
+    q: str = Query(min_length=1, max_length=80),
+    _user: User = Depends(require_admin()),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return _promo(server).lookup_voucher(q)
+
+
+def _export_day(server: Any) -> str:
+    name = "UTC"
+    config = getattr(server, "config", None)
+    configured = getattr(config, "default_timezone", None) if config is not None else None
+    if isinstance(configured, str) and configured.strip():
+        name = configured.strip()
+    try:
+        zone = ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        zone = ZoneInfo("UTC")
+    return datetime.now(zone).strftime("%Y%m%d")
+
+
 @admin_router.get("/reconciliation", summary="Campaign reconciliation snapshot")
 async def reconciliation_snapshot(
     campaign_id: int | None = None,
@@ -285,15 +313,15 @@ async def export_reconciliation(
     _user: User = Depends(require_admin()),
     server: Any = Depends(get_server),
 ) -> RawResponse:
+    filename = reconciliation_download_name(server.services.db, campaign_id, _export_day(server))
     content = build_reconciliation_xlsx(
         server.services.db, campaign_id=campaign_id, start=start, end=end
     )
-    slug = campaign_id if campaign_id is not None else "all"
     return RawResponse(
         content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f'attachment; filename="reconciliation_{slug}.xlsx"',
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "Referrer-Policy": "no-referrer",
         },
     )

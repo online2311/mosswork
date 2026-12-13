@@ -9,6 +9,7 @@ not divided by 1_000_000.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
@@ -17,6 +18,8 @@ from typing import Any, Literal
 from octop.infra.db.pool import DatabasePool
 from octop.infra.db.repos._base import now_ts
 from octop.infra.errors import ErrorCode, MossworkError
+
+logger = logging.getLogger(__name__)
 
 POLICY_CREDIT_BILLING = "credit_billing"
 MIN_BALANCE_MICRO = 50_000
@@ -176,7 +179,7 @@ def _active_remaining(conn: Any, user_id: int) -> int:
 
 
 def expire_all_due(db: DatabasePool, now: int | None = None) -> int:
-    """Zero every grant past its expiry and write expire ledger rows."""
+    """Zero every grant past its expiry and expire claimed vouchers past the campaign."""
     ts = now if now is not None else now_ts()
     with db.connect() as conn:
         rows = conn.execute(
@@ -189,6 +192,41 @@ def expire_all_due(db: DatabasePool, now: int | None = None) -> int:
     for row in rows:
         with db.transaction() as conn:
             expire_due_grants(conn, int(row["user_id"]), ts)
+    vouchers = expire_lapsed_claimed_vouchers(db, ts)
+    if vouchers:
+        logger.info("expired %s claimed vouchers past campaign validity", vouchers)
+    return len(rows)
+
+
+def expire_lapsed_claimed_vouchers(db: DatabasePool, now: int) -> int:
+    """Mark claimed vouchers expired once the campaign has ended or passed ends_at.
+
+    Redeemed vouchers stay redeemed. Their wallet grants expire on their own clock.
+    A paused campaign whose ends_at is still in the future keeps claimed cards.
+    """
+    with db.transaction() as conn:
+        rows = conn.execute(
+            """
+            SELECT v.id
+            FROM promo_vouchers v
+            JOIN promo_campaigns c ON c.id = v.campaign_id
+            WHERE v.status = 'claimed'
+              AND (
+                (c.ends_at IS NOT NULL AND c.ends_at < ?)
+                OR c.status = 'ended'
+              )
+            """,
+            (now,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                """
+                UPDATE promo_vouchers
+                SET status = 'expired'
+                WHERE id = ? AND status = 'claimed'
+                """,
+                (int(row["id"]),),
+            )
     return len(rows)
 
 
