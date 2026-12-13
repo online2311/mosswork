@@ -74,4 +74,18 @@ UPDATE usage_log
 SET billing_status = 'failed'
 WHERE billing_status IS NULL;
 
+CREATE TABLE IF NOT EXISTS credit_approval_requests (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind          TEXT NOT NULL,
+  target_type   TEXT NOT NULL,
+  target_id     INTEGER NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'approved', 'rejected')),
+  requested_by  INTEGER NOT NULL,
+  payload_json  TEXT NOT NULL DEFAULT '{}',
+  created_at    INTEGER NOT NULL,
+  resolved_by   INTEGER,
+  resolved_at   INTEGER
+);
+
 UPDATE _schema_version SET version = 45;

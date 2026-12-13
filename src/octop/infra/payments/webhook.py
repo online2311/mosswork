@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from typing import Any
 
 from octop.infra.credits.recharge import RechargeService
 from octop.infra.db.pool import DatabasePool
@@ -74,15 +75,13 @@ def apply_webhook(
             ),
         )
         if mismatch:
-            conn.execute(
-                "INSERT INTO audit_log(ts, actor, action, target, payload) VALUES (?, ?, ?, ?, ?)",
-                (
-                    ts,
-                    "webhook",
-                    "credits.payment.alert",
-                    event.order_no,
-                    json.dumps({"result": "mismatch", "event_id": event.event_id}),
-                ),
+            _alert_once(
+                conn,
+                now=ts,
+                target=event.order_no,
+                result="mismatch",
+                window=3600,
+                payload={"result": "mismatch", "event_id": event.event_id},
             )
         if str(order["status"]) == "closed" and event.paid:
             conn.execute(
@@ -121,16 +120,6 @@ def apply_webhook(
         else:
             return {"result": "ignored"}
     if mismatch:
-        _record_webhook(
-            db,
-            provider_code,
-            event.event_id,
-            event.order_no,
-            1,
-            "mismatch",
-            ts,
-            alert=True,
-        )
         raise MossworkError(
             ErrorCode.PAYMENT_AMOUNT_MISMATCH, "payment amount mismatch", status=409
         )
@@ -159,16 +148,40 @@ def _record_webhook(
             (provider, event_id, order_no, verified, result, now),
         )
         if alert:
-            conn.execute(
-                "INSERT INTO audit_log(ts, actor, action, target, payload) VALUES (?, ?, ?, ?, ?)",
-                (
-                    now,
-                    "webhook",
-                    "credits.payment.alert",
-                    order_no or event_id,
-                    json.dumps({"provider": provider, "result": result, "event_id": event_id}),
-                ),
+            _alert_once(
+                conn,
+                now=now,
+                target=f"{provider}:signature",
+                result=result,
+                window=60,
+                payload={"provider": provider, "result": result, "event_id": event_id},
             )
+
+
+def _alert_once(
+    conn: Any,
+    *,
+    now: int,
+    target: str,
+    result: str,
+    window: int,
+    payload: dict[str, Any],
+) -> None:
+    """Skip a repeat payment alert for the same target inside ``window`` seconds."""
+    marker = f'"result": "{result}"'
+    recent = conn.execute(
+        """
+        SELECT id FROM audit_log
+        WHERE action = 'credits.payment.alert' AND target = ? AND ts >= ? AND payload LIKE ?
+        """,
+        (target, now - window, f"%{marker}%"),
+    ).fetchone()
+    if recent is not None:
+        return
+    conn.execute(
+        "INSERT INTO audit_log(ts, actor, action, target, payload) VALUES (?, ?, ?, ?, ?)",
+        (now, "webhook", "credits.payment.alert", target, json.dumps(payload)),
+    )
 
 
 def _recorded_status(db: DatabasePool, order_id: int) -> PaymentStatus:
@@ -197,17 +210,30 @@ def sweep_pending(db: DatabasePool, *, now: int | None = None) -> int:
     with db.connect() as conn:
         rows = conn.execute(
             """
-            SELECT id, order_no FROM recharge_orders
+            SELECT * FROM recharge_orders
             WHERE channel = 'online' AND status = 'pending' AND expire_at IS NOT NULL AND expire_at < ?
             """,
             (ts,),
         ).fetchall()
     closed = 0
-    provider = provider_for("mock")
     for row in rows:
-        status = _recorded_status(db, int(row["id"]))
+        try:
+            provider = provider_for(str(row["method"]), db)
+        except MossworkError:
+            continue
+        status = provider.query(row)
         if status.paid:
-            RechargeService(db).credit(int(row["id"]), actor="query", now=ts)
+            with db.transaction() as conn:
+                updated = conn.execute(
+                    """
+                    UPDATE recharge_orders
+                    SET status = 'paid', payment_ref = ?, paid_at = ?, updated_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (status.provider_txn_id or f"query-{row['order_no']}", ts, ts, int(row["id"])),
+                )
+                if updated.rowcount == 1:
+                    RechargeService(db).credit(int(row["id"]), actor="query", now=ts, conn=conn)
             continue
         with db.transaction() as conn:
             updated = conn.execute(

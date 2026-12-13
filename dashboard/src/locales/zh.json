@@ -459,6 +459,7 @@
     "CARD_STATE_INVALID": "该充值卡不能进入该状态。",
     "PAYMENT_SIGNATURE_INVALID": "支付通知验签失败。",
     "PAYMENT_AMOUNT_MISMATCH": "支付通知与订单不一致。",
+    "SETTLEMENT_USAGE_MISSING": "该预占没有可结算用量。请提供真实用量或走人工核销。",
     "RECHARGE_ORDER_EXPIRED": "该充值单已关闭。",
     "RECHARGE_LIMIT_EXCEEDED": "充值金额超过配置上限。",
     "ADJUST_BUCKET_FORBIDDEN": "人工调账不能记入实付本金，请走充值单。"

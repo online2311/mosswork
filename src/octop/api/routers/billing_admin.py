@@ -188,6 +188,30 @@ def _set_frozen(server: Any, user_id: int, frozen: bool, reason: str, actor_id: 
             )
 
 
+@router.get("/recharge-orders", summary="List recharge orders")
+async def list_recharge_orders(
+    _user: User = Depends(require_permission("billing.view")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return {"items": _recharge(server).list_orders()}
+
+
+@router.get("/refunds", summary="List refund requests")
+async def list_refunds(
+    _user: User = Depends(require_permission("billing.view")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return {"items": _recharge(server).list_refunds()}
+
+
+@router.get("/approvals", summary="List pending billing reviews")
+async def list_approvals(
+    _user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, Any]:
+    return {"items": _recharge(server).list_approvals()}
+
+
 @router.post("/recharge-orders", summary="Create an offline recharge order")
 async def create_offline(
     body: OfflineOrderBody,
@@ -502,6 +526,11 @@ async def unsettled(
 
 class RetryBody(BaseModel):
     hold_ids: list[int] = Field(default_factory=list)
+    usage: dict[str, int] | None = None
+
+
+class HoldWriteoffBody(BaseModel):
+    reason: str = Field(min_length=5, max_length=500)
 
 
 @router.post("/finance/unsettled-usage/retry", summary="Retry failed hold settlement")
@@ -510,19 +539,32 @@ async def retry_unsettled(
     _user: User = Depends(require_permission("billing.finance")),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    from octop.infra.credits.holds import retry_failed_holds, settle_hold
+    from octop.infra.credits.holds import retry_failed_holds, settle_hold, usage_has_measure
 
     if not body.hold_ids:
         done = retry_failed_holds(server.services.db)
         return {"retried": done}
+    explicit = body.usage if usage_has_measure(body.usage) else None
     done = 0
     for hold_id in body.hold_ids:
         try:
-            settle_hold(server.services.db, hold_id)
+            settle_hold(server.services.db, hold_id, explicit)
             done += 1
         except MossworkError:
             continue
     return {"retried": done}
+
+
+@router.post("/finance/holds/{hold_id}/writeoff", summary="Write off a hold that has no usage")
+async def writeoff_hold_route(
+    hold_id: int,
+    body: HoldWriteoffBody,
+    user: User = Depends(require_permission("billing.finance")),
+    server: Any = Depends(get_server),
+) -> dict[str, int]:
+    from octop.infra.credits.holds import writeoff_hold
+
+    return writeoff_hold(server.services.db, hold_id, reason=body.reason, actor=user.username)
 
 
 @router.get("/pricing/{model_ref}/versions", summary="Price version history")
@@ -543,17 +585,43 @@ async def finance_summary(
     _user: User = Depends(require_permission("billing.finance")),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
-    del month
+    from octop.infra.credits.recharge import shanghai_month_bounds
+
+    start, end = shanghai_month_bounds(month)
     with server.services.db.connect() as conn:
         paid = conn.execute(
-            "SELECT COALESCE(SUM(remaining_micro_cny), 0) AS total FROM credit_grants WHERE bucket = 'paid' AND expired_at IS NULL"
+            """
+            SELECT COALESCE(SUM(remaining_micro_cny), 0) AS total
+            FROM credit_grants
+            WHERE bucket = 'paid' AND expired_at IS NULL
+            """
         ).fetchone()
         debt = conn.execute(
             "SELECT COALESCE(SUM(debt_micro_cny), 0) AS total FROM credit_accounts"
         ).fetchone()
+        recharged = conn.execute(
+            """
+            SELECT COALESCE(SUM(principal_micro_cny), 0) AS total
+            FROM recharge_orders
+            WHERE status IN ('credited', 'partially_refunded', 'refunded')
+              AND credited_at >= ? AND credited_at < ?
+            """,
+            (start, end),
+        ).fetchone()
+        consumed = conn.execute(
+            """
+            SELECT COALESCE(SUM(-delta_micro_cny), 0) AS total
+            FROM credit_ledger
+            WHERE kind = 'consume' AND delta_micro_cny < 0 AND created_at >= ? AND created_at < ?
+            """,
+            (start, end),
+        ).fetchone()
     return {
+        "month": month,
         "prepaid_liability_cny": format_cny(int(paid["total"])),
         "debt_cny": format_cny(int(debt["total"])),
+        "recharged_cny": format_cny(int(recharged["total"])),
+        "consumed_cny": format_cny(int(consumed["total"])),
     }
 
 

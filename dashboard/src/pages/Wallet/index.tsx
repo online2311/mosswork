@@ -23,6 +23,7 @@ type LedgerItem = {
   created_at: number;
 };
 type OrderItem = { order_no: string; status: string; principal_cny: string };
+type CaptchaConfig = { provider: string; site_key?: string; mock?: boolean };
 
 export default function WalletPage() {
   const [summary, setSummary] = useState<Summary | null>(null);
@@ -30,6 +31,10 @@ export default function WalletPage() {
   const [orders, setOrders] = useState<OrderItem[]>([]);
   const [statement, setStatement] = useState<LedgerItem[]>([]);
   const [pendingOrder, setPendingOrder] = useState<string | null>(null);
+  const [captcha, setCaptcha] = useState<CaptchaConfig>({
+    provider: "unconfigured",
+  });
+  const [captchaToken, setCaptchaToken] = useState("");
 
   async function reload() {
     const [wallet, page, recharge] = await Promise.all([
@@ -44,7 +49,38 @@ export default function WalletPage() {
 
   useEffect(() => {
     void reload().catch(() => setSummary(null));
+    void request<CaptchaConfig>("/auth/phone/captcha")
+      .then(setCaptcha)
+      .catch(() => setCaptcha({ provider: "unconfigured" }));
   }, []);
+
+  useEffect(() => {
+    if (captcha.provider !== "turnstile" || !captcha.site_key) return;
+    const script = document.createElement("script");
+    script.src =
+      "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.async = true;
+    script.onload = () => {
+      const host = document.getElementById("wallet-turnstile");
+      const api = (
+        window as unknown as {
+          turnstile?: {
+            render: (
+              el: HTMLElement,
+              options: { sitekey: string; callback: (token: string) => void },
+            ) => void;
+          };
+        }
+      ).turnstile;
+      if (host && api && captcha.site_key) {
+        api.render(host, {
+          sitekey: captcha.site_key,
+          callback: (token) => setCaptchaToken(token),
+        });
+      }
+    };
+    document.body.appendChild(script);
+  }, [captcha]);
 
   return (
     <div style={{ padding: 24, maxWidth: 960 }}>
@@ -129,12 +165,20 @@ export default function WalletPage() {
           onFinish={async (values: {
             card_no: string;
             pin: string;
-            captcha_token: string;
+            captcha_token?: string;
           }) => {
+            const token =
+              captcha.provider === "turnstile" || captcha.mock
+                ? captchaToken
+                : values.captcha_token || captchaToken;
+            if (!token) {
+              message.error("请先完成验证码");
+              return;
+            }
             try {
               await request("/credits/cards/redeem", {
                 method: "POST",
-                body: JSON.stringify(values),
+                body: JSON.stringify({ ...values, captcha_token: token }),
               });
               message.success("兑换成功");
               await reload();
@@ -149,9 +193,20 @@ export default function WalletPage() {
           <Form.Item name="pin" rules={[{ required: true }]}>
             <Input.Password placeholder="卡密" />
           </Form.Item>
-          <Form.Item name="captcha_token" rules={[{ required: true }]}>
-            <Input placeholder="验证码" />
-          </Form.Item>
+          {captcha.provider === "turnstile" && captcha.site_key ? (
+            <div id="wallet-turnstile" style={{ marginRight: 8 }} />
+          ) : captcha.mock || captcha.provider === "mock" ? (
+            <Button
+              style={{ marginRight: 8 }}
+              onClick={() => setCaptchaToken("mock-ok")}
+            >
+              {captchaToken ? "本地验证已完成" : "完成本地验证"}
+            </Button>
+          ) : (
+            <Form.Item name="captcha_token" rules={[{ required: true }]}>
+              <Input placeholder="验证码令牌" />
+            </Form.Item>
+          )}
           <Button htmlType="submit">兑换</Button>
         </Form>
       </Card>

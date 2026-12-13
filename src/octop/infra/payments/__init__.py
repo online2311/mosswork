@@ -57,6 +57,9 @@ class PaymentProvider(Protocol):
 class MockPaymentProvider:
     code = "mock"
 
+    def __init__(self, db: Any | None = None) -> None:
+        self._db = db
+
     def create_payment(self, order: Any, *, return_url: str, client_ip: str) -> PaymentIntent:
         del return_url, client_ip
         number = str(order["order_no"])
@@ -97,8 +100,35 @@ class MockPaymentProvider:
         )
 
     def query(self, order: Any) -> PaymentStatus:
-        del order
-        return PaymentStatus(paid=False, closed=False, amount_micro_cny=0, provider_txn_id="")
+        """Read the mock channel record. A lost webhook still reports a paid transaction."""
+        if self._db is None or order is None:
+            return PaymentStatus(paid=False, closed=False, amount_micro_cny=0, provider_txn_id="")
+        order_id = int(order["id"]) if "id" in order else None
+        with self._db.connect() as conn:
+            if order_id is None:
+                found = conn.execute(
+                    "SELECT id FROM recharge_orders WHERE order_no = ?",
+                    (str(order["order_no"]),),
+                ).fetchone()
+                order_id = None if found is None else int(found["id"])
+            txn = None
+            if order_id is not None:
+                txn = conn.execute(
+                    """
+                    SELECT status, amount_minor, provider_txn_id FROM payment_transactions
+                    WHERE order_id = ? AND kind = 'payment'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (order_id,),
+                ).fetchone()
+        if txn is None:
+            return PaymentStatus(paid=False, closed=False, amount_micro_cny=0, provider_txn_id="")
+        return PaymentStatus(
+            paid=str(txn["status"]) == "paid",
+            closed=str(txn["status"]) == "closed",
+            amount_micro_cny=int(txn["amount_minor"]),
+            provider_txn_id=str(txn["provider_txn_id"] or ""),
+        )
 
     def close(self, order: Any) -> None:
         del order
@@ -134,9 +164,9 @@ def mock_secret(secret_repo: Any | None = None) -> bytes:
     )
 
 
-def provider_for(code: str) -> PaymentProvider:
+def provider_for(code: str, db: Any | None = None) -> PaymentProvider:
     if code == "mock":
-        return MockPaymentProvider()
+        return MockPaymentProvider(db)
     raise MossworkError(
         ErrorCode.RECHARGE_STATE_INVALID, "payment provider is not enabled", status=400
     )

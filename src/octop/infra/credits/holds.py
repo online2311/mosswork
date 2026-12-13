@@ -325,6 +325,45 @@ def record_legacy_failure(
         return int(row["id"]) if row is not None else 0
 
 
+_USAGE_KEYS = (
+    "uncached_input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+    "units",
+)
+
+
+def usage_has_measure(payload: dict[str, Any] | None) -> bool:
+    """True when the payload carries a real token or unit count."""
+    if not payload:
+        return False
+    return any(int(payload.get(key) or 0) > 0 for key in _USAGE_KEYS)
+
+
+def _alert_missing_usage(db: DatabasePool, hold_id: int, *, now: int) -> None:
+    with db.transaction() as conn:
+        recent = conn.execute(
+            """
+            SELECT id FROM audit_log
+            WHERE action = 'credits.settlement.usage_missing' AND target = ? AND ts >= ?
+            """,
+            (str(hold_id), now - 3600),
+        ).fetchone()
+        if recent is not None:
+            return
+        conn.execute(
+            "INSERT INTO audit_log(ts, actor, action, target, payload) VALUES (?, ?, ?, ?, ?)",
+            (
+                now,
+                "billing",
+                "credits.settlement.usage_missing",
+                str(hold_id),
+                json.dumps({"hold_id": hold_id}),
+            ),
+        )
+
+
 def _hold_cost(conn: Any, hold: Any, usage: dict[str, Any], now: int) -> tuple[Any, int]:
     pricing = None
     if hold["pricing_id"] is not None:
@@ -365,7 +404,9 @@ def settle_hold(
 ) -> int:
     """Settle one hold. A second call is a no-op."""
     ts = now if now is not None else now_ts()
-    payload = usage or {}
+    payload = dict(usage or {})
+    missing_usage = False
+    settled_cost = 0
     with db.transaction() as conn:
         hold = conn.execute(
             f"SELECT * FROM credit_holds WHERE id = ?{for_update(db.dialect)}",
@@ -377,83 +418,120 @@ def settle_hold(
             return int(hold["settled_micro_cny"] or 0)
         user_id = int(hold["user_id"])
         lock_account(conn, user_id, ts, db.dialect)
-        if not payload and hold["actual_usage_json"]:
-            payload = json.loads(str(hold["actual_usage_json"]))
-        pricing, cost = _hold_cost(conn, hold, payload, ts)
-        updated = conn.execute(
-            """
-            UPDATE credit_holds
-            SET status = 'settled', closed_at = ?, settled_micro_cny = ?,
-                usage_log_id = COALESCE(?, usage_log_id),
-                actual_usage_json = ?, pricing_id = ?
-            WHERE id = ? AND status IN ('held', 'settlement_failed')
-            """,
-            (
-                ts,
+        if not usage_has_measure(payload) and hold["actual_usage_json"]:
+            stored = json.loads(str(hold["actual_usage_json"]))
+            if isinstance(stored, dict):
+                payload = stored
+        if str(hold["kind"]) != "legacy_usage" and not usage_has_measure(payload):
+            missing_usage = True
+        else:
+            pricing, cost = _hold_cost(conn, hold, payload, ts)
+            settled_cost = _apply_settlement(
+                conn,
+                db,
+                hold,
+                payload,
+                pricing,
                 cost,
                 usage_log_id,
-                _usage_payload(
-                    **{
-                        k: int(payload.get(k) or 0)
-                        for k in (
-                            "uncached_input_tokens",
-                            "cache_read_tokens",
-                            "cache_write_tokens",
-                            "output_tokens",
-                        )
-                    },
-                    units=payload.get("units"),
-                ),
-                pricing.id,
+                ts,
                 hold_id,
-            ),
+                user_id,
+            )
+    if missing_usage:
+        _alert_missing_usage(db, hold_id, now=ts)
+        raise MossworkError(
+            ErrorCode.SETTLEMENT_USAGE_MISSING,
+            "hold has no usage to settle",
+            status=409,
+            details={"hold_id": hold_id},
         )
-        if updated.rowcount != 1:
-            return int(hold["settled_micro_cny"] or 0)
-        ledger_usage_id = None
-        if str(hold["kind"]) == "legacy_usage":
-            raw_usage = usage_log_id if usage_log_id is not None else hold["usage_log_id"]
-            ledger_usage_id = None if raw_usage is None else int(raw_usage)
-        if cost > 0:
-            fefo_debit(
-                conn,
-                user_id=user_id,
-                amount=cost,
-                kind="consume",
-                now=ts,
-                usage_log_id=ledger_usage_id,
-                model_ref=str(hold["model_ref"]),
-                pricing_id=pricing.id,
-                allow_partial=True,
-                dialect=db.dialect,
-                hold_id=hold_id,
-                meta={"hold_id": hold_id},
-            )
-        amount = int(hold["amount_micro_cny"])
-        if str(hold["kind"]) != "legacy_usage" and amount:
-            conn.execute(
-                """
-                UPDATE credit_accounts
-                SET reserved_micro_cny = CASE
-                      WHEN reserved_micro_cny >= ? THEN reserved_micro_cny - ?
-                      ELSE 0 END,
-                    updated_at = ?,
-                    version = version + 1
-                WHERE user_id = ?
-                """,
-                (amount, amount, ts, user_id),
-            )
-        linked = usage_log_id or hold["usage_log_id"]
-        if linked is not None:
-            conn.execute(
-                """
-                UPDATE usage_log
-                SET billing_status = 'settled', sell_micro_cny = ?, pricing_id = ?, billing_error = NULL
-                WHERE id = ?
-                """,
-                (cost, pricing.id, int(linked)),
-            )
-        return cost
+    return settled_cost
+
+
+def _apply_settlement(
+    conn: Any,
+    db: DatabasePool,
+    hold: Any,
+    payload: dict[str, Any],
+    pricing: Any,
+    cost: int,
+    usage_log_id: int | None,
+    ts: int,
+    hold_id: int,
+    user_id: int,
+) -> int:
+    updated = conn.execute(
+        """
+        UPDATE credit_holds
+        SET status = 'settled', closed_at = ?, settled_micro_cny = ?,
+            usage_log_id = COALESCE(?, usage_log_id),
+            actual_usage_json = ?, pricing_id = ?
+        WHERE id = ? AND status IN ('held', 'settlement_failed')
+        """,
+        (
+            ts,
+            cost,
+            usage_log_id,
+            _usage_payload(
+                **{k: int(payload.get(k) or 0) for k in _USAGE_KEYS if k != "units"},
+                units=payload.get("units"),
+            ),
+            pricing.id,
+            hold_id,
+        ),
+    )
+    if updated.rowcount != 1:
+        return int(hold["settled_micro_cny"] or 0)
+    ledger_usage_id = None
+    if str(hold["kind"]) == "legacy_usage":
+        raw_usage = usage_log_id if usage_log_id is not None else hold["usage_log_id"]
+        ledger_usage_id = None if raw_usage is None else int(raw_usage)
+    if cost > 0:
+        fefo_debit(
+            conn,
+            user_id=user_id,
+            amount=cost,
+            kind="consume",
+            now=ts,
+            usage_log_id=ledger_usage_id,
+            model_ref=str(hold["model_ref"]),
+            pricing_id=pricing.id,
+            allow_partial=True,
+            dialect=db.dialect,
+            hold_id=hold_id,
+            meta={"hold_id": hold_id},
+        )
+    amount = int(hold["amount_micro_cny"])
+    if str(hold["kind"]) != "legacy_usage" and amount:
+        conn.execute(
+            """
+            UPDATE credit_accounts
+            SET reserved_micro_cny = CASE
+                  WHEN reserved_micro_cny >= ? THEN reserved_micro_cny - ?
+                  ELSE 0 END,
+                updated_at = ?,
+                version = version + 1
+            WHERE user_id = ?
+            """,
+            (amount, amount, ts, user_id),
+        )
+    linked = usage_log_id or hold["usage_log_id"]
+    if linked is not None:
+        ledger_cost = conn.execute(
+            "SELECT COALESCE(SUM(cost_micro_cny), 0) AS total FROM credit_ledger WHERE hold_id = ?",
+            (hold_id,),
+        ).fetchone()
+        conn.execute(
+            """
+            UPDATE usage_log
+            SET billing_status = 'settled', sell_micro_cny = ?, cost_micro_cny = ?,
+                pricing_id = ?, billing_error = NULL
+            WHERE id = ?
+            """,
+            (cost, int(ledger_cost["total"]), pricing.id, int(linked)),
+        )
+    return cost
 
 
 def settle_turn(
@@ -499,14 +577,12 @@ def settle_turn(
             cache_write_tokens=int(usage.get("cache_write_tokens") or 0),
             output_tokens=int(usage.get("output_tokens") or 0),
         )
-    open_ids = [
-        int(row["id"]) for row in linked if str(row["status"]) in {"held", "settlement_failed"}
-    ]
-    for hold_id in open_ids:
+    failed_ids = [int(row["id"]) for row in linked if str(row["status"]) == "settlement_failed"]
+    for hold_id in failed_ids:
         try:
-            settle_hold(db, hold_id, usage, usage_log_id=usage_log_id)
-        except MossworkError as exc:
-            mark_settlement_failed(db, hold_id, usage=usage, error=str(exc))
+            settle_hold(db, hold_id, None, usage_log_id=usage_log_id)
+        except MossworkError:
+            continue
     ids = [int(row["id"]) for row in linked]
     placeholders = ", ".join("?" for _ in ids)
     with db.transaction() as conn:
@@ -514,12 +590,34 @@ def settle_turn(
             f"UPDATE credit_holds SET usage_log_id = ? WHERE id IN ({placeholders}) AND usage_log_id IS NULL",
             (usage_log_id, *ids),
         )
-        failed = any(str(row["status"]) == "settlement_failed" for row in linked)
-        conn.execute(
-            "UPDATE usage_log SET billing_status = ? WHERE id = ?",
-            ("partial_failed" if failed else "settled", usage_log_id),
+        rows = conn.execute(
+            f"SELECT status, settled_micro_cny, pricing_id FROM credit_holds WHERE id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        sell = sum(int(row["settled_micro_cny"] or 0) for row in rows)
+        pricing_id = next(
+            (row["pricing_id"] for row in rows if row["pricing_id"] is not None), None
         )
-    return 0
+        cost_row = conn.execute(
+            f"SELECT COALESCE(SUM(cost_micro_cny), 0) AS total FROM credit_ledger WHERE hold_id IN ({placeholders})",
+            ids,
+        ).fetchone()
+        failed = any(str(row["status"]) == "settlement_failed" for row in rows)
+        conn.execute(
+            """
+            UPDATE usage_log
+            SET billing_status = ?, sell_micro_cny = ?, cost_micro_cny = ?, pricing_id = ?
+            WHERE id = ?
+            """,
+            (
+                "partial_failed" if failed else "settled",
+                sell,
+                int(cost_row["total"]),
+                pricing_id,
+                usage_log_id,
+            ),
+        )
+    return sell
 
 
 def begin_plugin_hold(
@@ -587,11 +685,16 @@ def expire_stale_holds(db: DatabasePool, *, now: int | None = None) -> int:
         hold_id = int(row["id"])
         if policy == "settle":
             try:
-                settle_hold(db, hold_id, {}, now=ts)
+                settle_hold(db, hold_id, None, now=ts)
                 changed += 1
                 continue
-            except MossworkError:
-                mark_settlement_failed(db, hold_id, usage={}, error="expire settle failed", now=ts)
+            except MossworkError as exc:
+                if exc.code is not ErrorCode.SETTLEMENT_USAGE_MISSING:
+                    mark_settlement_failed(
+                        db, hold_id, usage={}, error="expire settle failed", now=ts
+                    )
+                else:
+                    mark_settlement_failed(db, hold_id, usage={}, error="usage missing", now=ts)
                 changed += 1
                 continue
         if release_hold(db, hold_id, now=ts, status="expired"):
@@ -621,12 +724,67 @@ def retry_failed_holds(db: DatabasePool, *, limit: int = 50, now: int | None = N
                     usage = parsed
             except json.JSONDecodeError:
                 usage = {}
+        if not usage_has_measure(usage):
+            _alert_missing_usage(db, int(row["id"]), now=ts)
+            continue
         try:
             settle_hold(db, int(row["id"]), usage, now=ts)
             done += 1
         except MossworkError as exc:
+            if exc.code is ErrorCode.SETTLEMENT_USAGE_MISSING:
+                continue
             mark_settlement_failed(db, int(row["id"]), usage=usage, error=str(exc), now=ts)
     return done
+
+
+def writeoff_hold(
+    db: DatabasePool, hold_id: int, *, reason: str, actor: str, now: int | None = None
+) -> dict[str, int]:
+    """Explicit zero settlement. Automatic retry must not call this."""
+    if len(reason.strip()) < 5:
+        raise MossworkError(ErrorCode.RECHARGE_STATE_INVALID, "reason is required", status=400)
+    ts = now if now is not None else now_ts()
+    with db.transaction() as conn:
+        hold = conn.execute(
+            f"SELECT * FROM credit_holds WHERE id = ?{for_update(db.dialect)}",
+            (hold_id,),
+        ).fetchone()
+        if hold is None:
+            raise MossworkError(ErrorCode.NOT_FOUND, "hold not found")
+        if str(hold["status"]) not in {"held", "settlement_failed"}:
+            return {"settled_micro_cny": int(hold["settled_micro_cny"] or 0)}
+        amount = int(hold["amount_micro_cny"])
+        if str(hold["kind"]) != "legacy_usage" and amount:
+            conn.execute(
+                """
+                UPDATE credit_accounts
+                SET reserved_micro_cny = CASE
+                      WHEN reserved_micro_cny >= ? THEN reserved_micro_cny - ?
+                      ELSE 0 END,
+                    updated_at = ?
+                WHERE user_id = ?
+                """,
+                (amount, amount, ts, int(hold["user_id"])),
+            )
+        conn.execute(
+            """
+            UPDATE credit_holds
+            SET status = 'settled', settled_micro_cny = 0, closed_at = ?, last_error = ?
+            WHERE id = ? AND status IN ('held', 'settlement_failed')
+            """,
+            (ts, reason[:500], hold_id),
+        )
+        conn.execute(
+            "INSERT INTO audit_log(ts, actor, action, target, payload) VALUES (?, ?, ?, ?, ?)",
+            (
+                ts,
+                actor,
+                "credits.hold.writeoff",
+                str(hold_id),
+                json.dumps({"reason": reason}),
+            ),
+        )
+    return {"settled_micro_cny": 0}
 
 
 def reserved_formula(conn: Any, user_id: int) -> int:

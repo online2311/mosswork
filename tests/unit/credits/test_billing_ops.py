@@ -14,6 +14,7 @@ from octop.api.deps import is_jwt_exempt_path
 from octop.api.routers.auth_phone import _login_hits, _prune_hits
 from octop.api.routers.event_credits import AdjustBody
 from octop.infra.credits.billing import (
+    for_update,
     grant_credit,
     lookup_pricing,
     manual_adjust,
@@ -31,7 +32,7 @@ from octop.infra.credits.holds import (
     settle_hold,
     settle_turn,
 )
-from octop.infra.credits.recharge import RechargeService
+from octop.infra.credits.recharge import RechargeService, shanghai_day_start
 from octop.infra.credits.reconcile import reconciliation_overview
 from octop.infra.credits.schedule import (
     CARD_EXPIRY_JOB_ID,
@@ -43,10 +44,10 @@ from octop.infra.credits.schedule import (
     install_credit_expiry_job,
 )
 from octop.infra.db.migrate import run_migrations
-from octop.infra.db.pool import SqlitePool
+from octop.infra.db.pool import SqlitePool, qmark_to_pyformat
 from octop.infra.db.repos.users import UserRepo
 from octop.infra.errors import ErrorCode, MossworkError
-from octop.infra.payments.webhook import apply_webhook
+from octop.infra.payments.webhook import apply_webhook, sweep_pending
 from octop.infra.users.permissions import PERMISSIONS
 
 
@@ -617,14 +618,17 @@ def test_event_user_can_open_wallet_routes_and_not_admin() -> None:
     assert not external_event_http_denied(role, "/api/auth/login", "POST")
     assert not external_event_http_denied(role, "/api/auth/phone/send-code", "POST")
     for path in (
-        "/api/company-runtime/tasks",
-        "/api/executions",
+        "/api/auth/me",
+        "/api/auth/logout",
         "/api/uploads",
-        "/api/slash",
-        "/api/identity/members",
         "/api/preferences",
-        "/api/admin/pricing",
+        "/api/slash",
+        "/api/executions",
+        "/api/company-runtime/tasks",
+        "/api/credits/summary",
     ):
+        assert not external_event_http_denied(role, path, "GET")
+    for path in ("/api/identity/members", "/api/admin/pricing", "/api/cron"):
         assert external_event_http_denied(role, path, "POST")
     assert external_event_http_denied(role, "/api/admin/recharge-orders", "POST")
     assert external_event_http_denied(role, "/api/admin/cards", "GET")
@@ -806,8 +810,8 @@ def test_refund_waits_for_approval_and_debits_only_that_order(
     service = RechargeService(pool)
     first = service.create_offline(
         user_id=user_id,
-        principal_micro=1_000_000,
-        paid_micro=1_000_000,
+        principal_micro=10_000_000,
+        paid_micro=10_000_000,
         method="cash",
         payment_ref="R-1",
         payer_name="甲",
@@ -830,7 +834,7 @@ def test_refund_waits_for_approval_and_debits_only_that_order(
     service.confirm_paid(int(second["id"]), actor_id=admin, payment_ref="R-2")
     requested = service.request_refund(
         int(first["id"]),
-        amount_micro=1_000_000,
+        amount_micro=5_000_000,
         reason="customer asked",
         actor_id=admin,
         idempotency_key="rf-ask",
@@ -839,16 +843,11 @@ def test_refund_waits_for_approval_and_debits_only_that_order(
         payee_name="甲",
     )
     assert requested["status"] == "requested"
-    with pool.connect() as conn:
-        still = conn.execute(
-            """
-            SELECT remaining_micro_cny FROM credit_grants
-            WHERE recharge_order_id = ? AND bucket = 'paid'
-            """,
-            (int(second["id"]),),
-        ).fetchone()
-    assert int(still["remaining_micro_cny"]) == 2_000_000
-    service.approve_refund(int(requested["id"]), actor_id=admin)
+    approver = _user(pool, "approver")
+    with pytest.raises(MossworkError) as same_actor:
+        service.approve_refund(int(requested["id"]), actor_id=admin)
+    assert same_actor.value.status == 403
+    service.approve_refund(int(requested["id"]), actor_id=approver)
     with pool.connect() as conn:
         other = conn.execute(
             """
@@ -858,14 +857,31 @@ def test_refund_waits_for_approval_and_debits_only_that_order(
             (int(second["id"]),),
         ).fetchone()
         own = conn.execute(
+            "SELECT * FROM recharge_orders WHERE id = ?",
+            (int(first["id"]),),
+        ).fetchone()
+        assert service.refundable(conn, own) == 5_000_000
+    assert int(other["remaining_micro_cny"]) == 2_000_000
+    again = service.request_refund(
+        int(first["id"]),
+        amount_micro=5_000_000,
+        reason="second part",
+        actor_id=admin,
+        idempotency_key="rf-ask-2",
+        payout_method="offline",
+        identity_verified=True,
+        payee_name="甲",
+    )
+    service.approve_refund(int(again["id"]), actor_id=approver)
+    with pool.connect() as conn:
+        left = conn.execute(
             """
             SELECT remaining_micro_cny FROM credit_grants
             WHERE recharge_order_id = ? AND bucket = 'paid'
             """,
             (int(first["id"]),),
         ).fetchone()
-    assert int(other["remaining_micro_cny"]) == 2_000_000
-    assert int(own["remaining_micro_cny"]) == 0
+    assert int(left["remaining_micro_cny"]) == 0
 
 
 def test_same_actor_approval_is_persisted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -962,3 +978,213 @@ def test_card_pepper_is_stable(tmp_path: Path) -> None:
     pool, _admin = _db(tmp_path)
     repo = SecretRepo(pool)
     assert load_card_pepper(repo) == load_card_pepper(repo)
+
+
+def test_missing_usage_is_not_settled_as_zero(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "missing-usage")
+    _enable(pool, user_id)
+    _price(pool, admin)
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=5_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+    hold_id = place_hold(
+        pool,
+        user_id=user_id,
+        request_id="missing-1",
+        kind="model",
+        model_ref="demo/m",
+        amount=50_000,
+        max_slots=5,
+    )
+    assert hold_id
+    mark_settlement_failed(pool, int(hold_id), usage={}, error="no metadata")
+    with pytest.raises(MossworkError) as missing:
+        settle_hold(pool, int(hold_id))
+    assert missing.value.code is ErrorCode.SETTLEMENT_USAGE_MISSING
+    with pool.connect() as conn:
+        row = conn.execute(
+            "SELECT status, settled_micro_cny FROM credit_holds WHERE id = ?",
+            (hold_id,),
+        ).fetchone()
+    assert row["status"] == "settlement_failed"
+    assert row["settled_micro_cny"] is None or int(row["settled_micro_cny"] or 0) == 0
+
+
+def test_settle_turn_uses_each_hold_usage(tmp_path: Path) -> None:
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "two-holds")
+    _enable(pool, user_id)
+    _price(pool, admin)
+    with pool.transaction() as conn:
+        grant_credit(
+            conn,
+            user_id=user_id,
+            amount=5_000_000,
+            expires_at=2_000_000_000,
+            source="topup",
+            kind="topup",
+            now=10,
+            bucket="paid",
+            dialect="sqlite",
+        )
+        conn.execute(
+            "INSERT INTO agents(agent_id, user_id, name, enabled, created_at, updated_at) "
+            "VALUES ('agt2', ?, 'a', 1, 1, 1)",
+            (user_id,),
+        )
+        conn.execute(
+            "INSERT INTO usage_log(ts, agent_id, user_id) VALUES (1, 'agt2', ?)", (user_id,)
+        )
+        usage_id = int(conn.execute("SELECT id FROM usage_log").fetchone()[0])
+    first = place_hold(
+        pool,
+        user_id=user_id,
+        request_id="turn-a",
+        kind="model",
+        model_ref="demo/m",
+        amount=50_000,
+        turn_key="turn-1",
+        max_slots=5,
+    )
+    second = place_hold(
+        pool,
+        user_id=user_id,
+        request_id="turn-b",
+        kind="model",
+        model_ref="demo/m",
+        amount=50_000,
+        turn_key="turn-1",
+        max_slots=5,
+    )
+    assert first and second
+    mark_settlement_failed(pool, int(first), usage={"output_tokens": 1000}, error="a")
+    mark_settlement_failed(pool, int(second), usage={"output_tokens": 2000}, error="b")
+    settle_turn(
+        pool,
+        usage_log_id=usage_id,
+        user_id=user_id,
+        model_ref="demo/m",
+        usage={"output_tokens": 1_000_000, "uncached_input_tokens": 0},
+        turn_key="turn-1",
+    )
+    with pool.connect() as conn:
+        consumed = conn.execute(
+            """
+            SELECT COALESCE(SUM(-delta_micro_cny), 0) AS total
+            FROM credit_ledger WHERE user_id = ? AND kind = 'consume'
+            """,
+            (user_id,),
+        ).fetchone()
+    assert int(consumed["total"]) == 3000
+    with pool.connect() as conn:
+        logged = conn.execute(
+            "SELECT sell_micro_cny, pricing_id FROM usage_log WHERE id = ?",
+            (usage_id,),
+        ).fetchone()
+    assert int(logged["sell_micro_cny"]) == 3000
+    assert logged["pricing_id"] is not None
+
+
+def test_mismatch_alert_is_deduped_and_query_credits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MOSSWORK_PAYMENT_MOCK_SECRET", "test-secret")
+    pool, _admin = _db(tmp_path)
+    user_id = _user(pool, "query-pay")
+    _enable(pool, user_id)
+    service = RechargeService(pool)
+    order = service.create_online(
+        user_id=user_id, amount_micro=10_000_000, provider="mock", idempotency_key="q-1"
+    )
+
+    def _post(event_id: str, amount: int) -> None:
+        body = json.dumps(
+            {
+                "event_id": event_id,
+                "order_no": order["order_no"],
+                "amount_micro_cny": amount,
+                "currency": "CNY",
+                "paid": True,
+            }
+        ).encode()
+        signature = hmac.new(b"test-secret", body, hashlib.sha256).hexdigest()
+        apply_webhook(pool, "mock", {"X-Mock-Signature": signature}, body)
+
+    with pytest.raises(MossworkError):
+        _post("bad-1", 1)
+    with pytest.raises(MossworkError):
+        _post("bad-2", 1)
+    with pool.connect() as conn:
+        alerts = conn.execute(
+            "SELECT COUNT(*) AS n FROM audit_log WHERE action = 'credits.payment.alert'"
+        ).fetchone()
+    assert int(alerts["n"]) == 1
+    with pool.transaction() as conn:
+        conn.execute(
+            "UPDATE payment_transactions SET status = 'paid' WHERE order_id = ?",
+            (int(order["id"]),),
+        )
+        conn.execute(
+            "UPDATE recharge_orders SET expire_at = 1 WHERE id = ?",
+            (int(order["id"]),),
+        )
+    assert sweep_pending(pool, now=10) == 0
+    summary = wallet_summary(pool, user_id)
+    assert summary["available_micro_cny"] == 10_000_000
+
+
+def test_postgresql_sql_shape() -> None:
+    locked = f"SELECT * FROM prepaid_cards WHERE card_no = ?{for_update('postgresql')}"
+    assert qmark_to_pyformat(locked) == (
+        "SELECT * FROM prepaid_cards WHERE card_no = %s FOR UPDATE"
+    )
+    assert for_update("sqlite") == ""
+    assert "RETURNING id" in (
+        "INSERT INTO prepaid_card_stock_outs(batch_id) VALUES (?) RETURNING id"
+    )
+    assert qmark_to_pyformat("ROLLBACK TO SAVEPOINT claim_phone_user") == (
+        "ROLLBACK TO SAVEPOINT claim_phone_user"
+    )
+
+
+def test_daily_cap_uses_shanghai_day() -> None:
+    from datetime import UTC, datetime
+
+    ts = int(datetime(2026, 12, 13, 16, 30, tzinfo=UTC).timestamp())
+    start = shanghai_day_start(ts)
+    assert start == int(datetime(2026, 12, 13, 16, 0, tzinfo=UTC).timestamp())
+    assert start != ts - (ts % 86400)
+
+
+def test_reverse_does_not_self_approve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MOSSWORK_CREDIT_APPROVAL_THRESHOLD_MICRO", "999999999999")
+    pool, admin = _db(tmp_path)
+    user_id = _user(pool, "reverse-user")
+    service = RechargeService(pool)
+    order = service.create_offline(
+        user_id=user_id,
+        principal_micro=1_000_000,
+        paid_micro=1_000_000,
+        method="cash",
+        payment_ref="REV-1",
+        payer_name="甲",
+        proof_file_ids=["a"],
+        idempotency_key="rev-1",
+        actor_id=admin,
+    )
+    service.confirm_paid(int(order["id"]), actor_id=admin, payment_ref="REV-1")
+    requested = service.reverse(int(order["id"]), actor_id=admin, reason="book a reversal")
+    assert requested["status"] == "requested"
+    with pytest.raises(MossworkError) as denied:
+        service.approve_refund(int(requested["id"]), actor_id=admin)
+    assert denied.value.status == 403

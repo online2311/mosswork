@@ -459,6 +459,7 @@
     "CARD_STATE_INVALID": "This prepaid card cannot move to that status.",
     "PAYMENT_SIGNATURE_INVALID": "The payment notification signature is invalid.",
     "PAYMENT_AMOUNT_MISMATCH": "The payment notification does not match the order.",
+    "SETTLEMENT_USAGE_MISSING": "This hold has no usage to settle. Provide usage or write it off.",
     "RECHARGE_ORDER_EXPIRED": "This recharge order is closed.",
     "RECHARGE_LIMIT_EXCEEDED": "The recharge amount exceeds the configured limit.",
     "ADJUST_BUCKET_FORBIDDEN": "Manual adjustments cannot add paid principal. Create a recharge order instead."

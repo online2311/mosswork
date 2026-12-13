@@ -6,6 +6,7 @@ import json
 import secrets
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from octop.infra.credits.billing import (
     PAID_EXPIRES_AT,
@@ -48,6 +49,26 @@ _OFFLINE_METHODS = {
     "cash",
     "agent_on_behalf",
 }
+
+
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def shanghai_month_bounds(month: str) -> tuple[int, int]:
+    year, month_n = (int(part) for part in month.split("-"))
+    start = datetime(year, month_n, 1, tzinfo=_SHANGHAI)
+    if month_n == 12:
+        end = datetime(year + 1, 1, 1, tzinfo=_SHANGHAI)
+    else:
+        end = datetime(year, month_n + 1, 1, tzinfo=_SHANGHAI)
+    return int(start.timestamp()), int(end.timestamp())
+
+
+def shanghai_day_start(ts: int) -> int:
+    """Unix time of 00:00 on the Asia/Shanghai calendar day containing ``ts``."""
+    local = datetime.fromtimestamp(ts, _SHANGHAI)
+    start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(start.timestamp())
 
 
 def order_no(now: int) -> str:
@@ -139,7 +160,7 @@ class RechargeService:
                 raise MossworkError(
                     ErrorCode.RECHARGE_LIMIT_EXCEEDED, "recharge amount out of range", status=429
                 )
-            day_start = ts - (ts % 86400)
+            day_start = shanghai_day_start(ts)
             spent = conn.execute(
                 """
                 SELECT COALESCE(SUM(principal_micro_cny), 0) AS total
@@ -326,18 +347,27 @@ class RechargeService:
             ):
                 approval = conn.execute(
                     """
-                    INSERT INTO audit_log(ts, actor, action, target, payload)
-                    VALUES (?, ?, 'credits.approval.pending', ?, ?)
+                    INSERT INTO credit_approval_requests(
+                      kind, target_type, target_id, status, requested_by, payload_json, created_at
+                    ) VALUES ('recharge_confirm', 'recharge_order', ?, 'pending', ?, ?, ?)
                     RETURNING id
                     """,
                     (
-                        ts,
-                        str(actor_id),
-                        str(order_id),
+                        order_id,
+                        actor_id,
                         json.dumps({"kind": "recharge", "order_id": order_id}, ensure_ascii=False),
+                        ts,
                     ),
                 ).fetchone()
                 approval_id = int(approval["id"])
+                _audit(
+                    conn,
+                    ts,
+                    str(actor_id),
+                    "credits.approval.pending",
+                    str(order_id),
+                    {"approval_id": approval_id},
+                )
             else:
                 conn.execute(
                     """
@@ -467,7 +497,7 @@ class RechargeService:
             raise MossworkError(
                 ErrorCode.REFUND_EXCEEDS_REFUNDABLE, "nothing to reverse", status=409
             )
-        requested = self.request_refund(
+        return self.request_refund(
             order_id,
             amount_micro=amount,
             reason=reason,
@@ -478,7 +508,6 @@ class RechargeService:
             payee_name="reversal",
             now=ts,
         )
-        return self.approve_refund(int(requested["id"]), actor_id=actor_id, now=ts)
 
     def refundable(self, conn: Any, order: Any) -> int:
         grant = conn.execute(
@@ -491,12 +520,11 @@ class RechargeService:
         ).fetchone()
         if grant is None:
             return 0
-        consumed = int(grant["initial_micro_cny"]) - int(grant["remaining_micro_cny"])
-        raw = int(order["principal_micro_cny"]) - int(order["refunded_micro_cny"]) - consumed
-        available, _status, reserved, debt = spendable_micro(conn, int(order["user_id"]))
-        del available
-        capped = int(grant["remaining_micro_cny"]) - reserved - debt
-        return max(0, min(raw, capped))
+        remaining = int(grant["remaining_micro_cny"])
+        unrefunded = int(order["principal_micro_cny"]) - int(order["refunded_micro_cny"])
+        _available, _status, reserved, debt = spendable_micro(conn, int(order["user_id"]))
+        room = remaining - reserved - debt
+        return max(0, min(unrefunded, remaining, room))
 
     def request_refund(
         self,
@@ -606,6 +634,12 @@ class RechargeService:
             if str(refund["status"]) != "requested":
                 raise MossworkError(
                     ErrorCode.RECHARGE_STATE_INVALID, "refund cannot be approved", status=409
+                )
+            if refund["requested_by"] is not None and int(refund["requested_by"]) == actor_id:
+                raise MossworkError(
+                    ErrorCode.FORBIDDEN,
+                    "approver must differ from requester",
+                    status=403,
                 )
             order = conn.execute(
                 "SELECT * FROM recharge_orders WHERE id = ?",
@@ -809,6 +843,63 @@ class RechargeService:
             "debt_micro_cny": remaining_debt,
             "available_micro_cny": available,
         }
+
+    def list_orders(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM recharge_orders ORDER BY created_at DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_order_dict(row) for row in rows]
+
+    def list_refunds(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM credit_refunds
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "order_id": int(row["order_id"]),
+                "refund_no": str(row["refund_no"]),
+                "status": str(row["status"]),
+                "amount_micro_cny": int(row["amount_micro_cny"]),
+                "amount_cny": format_cny(int(row["amount_micro_cny"])),
+                "requested_by": int(row["requested_by"]),
+                "approved_by": None if row["approved_by"] is None else int(row["approved_by"]),
+                "payout_method": str(row["payout_method"]),
+            }
+            for row in rows
+        ]
+
+    def list_approvals(self, *, status: str = "pending", limit: int = 50) -> list[dict[str, Any]]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM credit_approval_requests
+                WHERE status = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (status, limit),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "kind": str(row["kind"]),
+                "target_type": str(row["target_type"]),
+                "target_id": int(row["target_id"]),
+                "status": str(row["status"]),
+                "requested_by": int(row["requested_by"]),
+                "created_at": int(row["created_at"]),
+            }
+            for row in rows
+        ]
 
     def list_user_orders(self, user_id: int) -> list[dict[str, Any]]:
         with self._db.connect() as conn:

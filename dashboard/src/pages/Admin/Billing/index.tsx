@@ -19,6 +19,8 @@ export default function AdminBillingPage() {
   const [holds, setHolds] = useState<Record<string, unknown>[]>([]);
   const [exportedPins, setExportedPins] = useState<string>("");
   const [reconcile, setReconcile] = useState<unknown>(null);
+  const [refunds, setRefunds] = useState<Record<string, unknown>[]>([]);
+  const [approvals, setApprovals] = useState<Record<string, unknown>[]>([]);
 
   useEffect(() => {
     void request<{ items: Record<string, unknown>[] }>(
@@ -162,7 +164,10 @@ export default function AdminBillingPage() {
                           method: "POST",
                           body: JSON.stringify({
                             ...values,
-                            proof_file_ids: ["proof"],
+                            proof_file_ids: String(values.proof_ids || "")
+                              .split(/[,，\s]+/)
+                              .map((item) => item.trim())
+                              .filter(Boolean),
                             idempotency_key: `ops-${Date.now()}`,
                           }),
                         },
@@ -215,6 +220,13 @@ export default function AdminBillingPage() {
                     rules={[{ required: true }]}
                   >
                     <Input />
+                  </Form.Item>
+                  <Form.Item
+                    name="proof_ids"
+                    label="凭证 ID 或说明"
+                    rules={[{ required: true }]}
+                  >
+                    <Input placeholder="多个凭证用逗号分隔" />
                   </Form.Item>
                   <Button htmlType="submit" type="primary">
                     新建后台充值
@@ -270,6 +282,140 @@ export default function AdminBillingPage() {
                   </Form.Item>
                   <Button htmlType="submit">审批退款</Button>
                 </Form>
+                <Button
+                  style={{ marginTop: 16 }}
+                  onClick={() => {
+                    void Promise.all([
+                      request<{ items: Record<string, unknown>[] }>(
+                        "/admin/recharge-orders",
+                      ),
+                      request<{ items: Record<string, unknown>[] }>(
+                        "/admin/refunds",
+                      ),
+                      request<{ items: Record<string, unknown>[] }>(
+                        "/admin/approvals",
+                      ),
+                    ]).then(([orderPage, refundPage, approvalPage]) => {
+                      setOrders(orderPage.items);
+                      setRefunds(refundPage.items);
+                      setApprovals(approvalPage.items);
+                    });
+                  }}
+                >
+                  刷新订单、退款与复核
+                </Button>
+                <Table
+                  style={{ marginTop: 16 }}
+                  rowKey={(row) => String(row.id)}
+                  dataSource={refunds}
+                  pagination={false}
+                  columns={[
+                    { title: "退款", dataIndex: "refund_no" },
+                    { title: "状态", dataIndex: "status" },
+                    { title: "金额", dataIndex: "amount_cny" },
+                    { title: "申请人", dataIndex: "requested_by" },
+                    {
+                      title: "操作",
+                      render: (_value, row) => (
+                        <>
+                          <Button
+                            onClick={() => {
+                              void request(
+                                `/admin/refunds/${String(row.id)}/reject`,
+                                {
+                                  method: "POST",
+                                },
+                              ).then(() => message.success("已拒绝"));
+                            }}
+                          >
+                            拒绝
+                          </Button>
+                        </>
+                      ),
+                    },
+                  ]}
+                />
+                <Form
+                  style={{ marginTop: 8 }}
+                  layout="inline"
+                  onFinish={async (values: {
+                    order_id: string;
+                    amount_cny: string;
+                    reason: string;
+                  }) => {
+                    try {
+                      await request(
+                        `/admin/recharge-orders/${values.order_id}/refunds`,
+                        {
+                          method: "POST",
+                          body: JSON.stringify({
+                            amount_cny: values.amount_cny,
+                            reason: values.reason,
+                            idempotency_key: `rf-${Date.now()}`,
+                            payout_method: "offline",
+                            identity_verified: true,
+                            payee_name: "同名账户",
+                          }),
+                        },
+                      );
+                      message.success("已提交退款申请");
+                    } catch (exc) {
+                      message.error(apiErrorMessage(exc, "申请失败"));
+                    }
+                  }}
+                >
+                  <Form.Item name="order_id" rules={[{ required: true }]}>
+                    <Input placeholder="订单 ID" />
+                  </Form.Item>
+                  <Form.Item name="amount_cny" rules={[{ required: true }]}>
+                    <Input placeholder="退款金额" />
+                  </Form.Item>
+                  <Form.Item name="reason" rules={[{ required: true }]}>
+                    <Input placeholder="原因" />
+                  </Form.Item>
+                  <Button htmlType="submit">申请退款</Button>
+                </Form>
+                <Form
+                  style={{ marginTop: 8 }}
+                  layout="inline"
+                  onFinish={async (values: {
+                    order_id: string;
+                    reason: string;
+                  }) => {
+                    try {
+                      await request(
+                        `/admin/recharge-orders/${values.order_id}/reverse`,
+                        {
+                          method: "POST",
+                          body: JSON.stringify({ reason: values.reason }),
+                        },
+                      );
+                      message.success("已提交冲红，等待另一人审批");
+                    } catch (exc) {
+                      message.error(apiErrorMessage(exc, "冲红失败"));
+                    }
+                  }}
+                >
+                  <Form.Item name="order_id" rules={[{ required: true }]}>
+                    <Input placeholder="冲红订单 ID" />
+                  </Form.Item>
+                  <Form.Item name="reason" rules={[{ required: true }]}>
+                    <Input placeholder="冲红原因" />
+                  </Form.Item>
+                  <Button htmlType="submit">冲红</Button>
+                </Form>
+                <Typography.Title level={5}>大额复核</Typography.Title>
+                <Table
+                  rowKey={(row) => String(row.id)}
+                  dataSource={approvals}
+                  pagination={false}
+                  columns={[
+                    { title: "复核", dataIndex: "id" },
+                    { title: "类型", dataIndex: "kind" },
+                    { title: "目标", dataIndex: "target_id" },
+                    { title: "状态", dataIndex: "status" },
+                  ]}
+                />
               </Card>
             ),
           },
@@ -322,6 +468,66 @@ export default function AdminBillingPage() {
                     {exportedPins}
                   </Typography.Paragraph>
                 ) : null}
+                <Form
+                  style={{ marginTop: 12 }}
+                  layout="inline"
+                  onFinish={async (values: Record<string, string>) => {
+                    try {
+                      await request(
+                        `/admin/card-batches/${values.batch_id}/stock-out`,
+                        {
+                          method: "POST",
+                          body: JSON.stringify({
+                            card_no_from: values.card_no_from,
+                            card_no_to: values.card_no_to,
+                            receiver: values.receiver,
+                            amount_received_cny:
+                              values.amount_received_cny || "0",
+                          }),
+                        },
+                      );
+                      message.success("已出库");
+                    } catch (exc) {
+                      message.error(apiErrorMessage(exc, "出库失败"));
+                    }
+                  }}
+                >
+                  <Form.Item name="batch_id" rules={[{ required: true }]}>
+                    <Input placeholder="批次 ID" />
+                  </Form.Item>
+                  <Form.Item name="card_no_from" rules={[{ required: true }]}>
+                    <Input placeholder="起始卡号" />
+                  </Form.Item>
+                  <Form.Item name="card_no_to" rules={[{ required: true }]}>
+                    <Input placeholder="结束卡号" />
+                  </Form.Item>
+                  <Form.Item name="receiver" rules={[{ required: true }]}>
+                    <Input placeholder="领取人" />
+                  </Form.Item>
+                  <Form.Item name="amount_received_cny">
+                    <Input placeholder="实收金额" />
+                  </Form.Item>
+                  <Button htmlType="submit">出库</Button>
+                </Form>
+                <Form
+                  style={{ marginTop: 12 }}
+                  layout="inline"
+                  onFinish={async (values: { card_no: string }) => {
+                    try {
+                      await request(`/admin/cards/${values.card_no}/void`, {
+                        method: "POST",
+                      });
+                      message.success("已作废");
+                    } catch (exc) {
+                      message.error(apiErrorMessage(exc, "作废失败"));
+                    }
+                  }}
+                >
+                  <Form.Item name="card_no" rules={[{ required: true }]}>
+                    <Input placeholder="作废卡号" />
+                  </Form.Item>
+                  <Button htmlType="submit">作废</Button>
+                </Form>
                 <Form
                   style={{ marginTop: 12 }}
                   layout="inline"
